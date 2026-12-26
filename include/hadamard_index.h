@@ -24,12 +24,18 @@ int hadamard_rotate_f32(const float *in, float *out, size_t dim);
 /* Mode-selectable exact orthogonal Hadamard rotation (mode=0, 1, or 2). */
 int hadamard_rotate_ex_f32(const float *in, float *out, size_t dim, int mode);
 
-/* Encode n vectors of dimension dim into 1-bit RaBitQ codes (dim/8 bytes/vec).
- * - centroid == NULL: uncentered; r_i = x_unit, f_i = 1 / ||P x_unit||_1.
- * - centroid != NULL: orthogonal centroid decomposition along u = centroid/||centroid||:
- *     a_i = <x_unit, u>, r_i = x_unit - a_i * u (orthogonal to u, ||r_i||^2 = 1 - a_i^2 <= 1),
- *     f_i = ||r_i||_2^2 / ||P r_i||_1.
- * out_factors and out_proj_mu may be NULL. Returns 0 on success, -1 on error. */
+/* Pre-transpose row-major codes[n, bytes_per_vec] into 16-vector SIMD FastScan blocks:
+ *   out_packed[blk * bytes_per_vec * 16 + b * 16 + lane] = codes[(blk*16+lane) * bytes_per_vec + b]
+ * out_packed must hold ((n + 15) / 16) * 16 * bytes_per_vec bytes.
+ * Returns 0 on success, -1 on error. */
+int fastscan_pack_blocks(
+    const uint8_t *codes,
+    size_t n,
+    size_t bytes_per_vec,
+    uint8_t *out_packed
+);
+
+/* Encode n vectors of dimension dim into 1-bit RaBitQ codes (dim/8 bytes/vec). */
 int rabitq_encode_1bit(
     const float *vecs,
     size_t n,
@@ -41,9 +47,7 @@ int rabitq_encode_1bit(
     float *out_proj_mu
 );
 
-/* Encode n vectors of dimension dim into 2-bit Lloyd-Max Gaussian RaBitQ codes
- * (dim/4 bytes/vec, 4 dims/byte little-endian) with orthogonal centroid decomposition.
- * out_factors and out_proj_mu may be NULL. Returns 0 on success, -1 on error. */
+/* Encode n vectors of dimension dim into 2-bit Lloyd-Max Gaussian RaBitQ codes (dim/4 bytes/vec). */
 int rabitq_encode_2bit(
     const float *vecs,
     size_t n,
@@ -55,8 +59,48 @@ int rabitq_encode_2bit(
     float *out_proj_mu
 );
 
-/* Symmetric per-row int8 quantization of n vectors of dimension dim.
- * out_scales may be NULL. Returns 0 on success, -1 on error. */
+/* Encode n vectors with rank-r orthonormal subspace U[r, dim] (1 <= r <= 32) + residual RaBitQ.
+ * - out_subspace_q14: n * r int16_t values storing round(clamp(<x_unit, u_k>, -1, 1) * 16383).
+ * - out_codes: n * (dim/8 for 1-bit, dim/4 for 2-bit) row-major codes of rotated residual r = x - U^T (U x).
+ * - out_factors: n float32 unbiased RaBitQ rescaling factors for the orthogonal residual.
+ * Returns 0 on success, -1 on error. */
+int rabitq_encode_subspace(
+    const float *vecs,
+    size_t n,
+    size_t dim,
+    int bits_per_dim,
+    const float *basis_u,
+    size_t rank,
+    int use_hadamard,
+    uint8_t *out_codes,
+    float *out_factors,
+    int16_t *out_subspace_q14
+);
+
+/* Encode n vectors into Hierarchical 2+2 = 4-bit Lloyd-Max Bit-Plane RaBitQ (zero duplicate bits).
+ * - out_hi2: n * (dim/4) uint8 top-2-bit coarse codes (for Stage-1 FastScan).
+ * - out_lo2: n * (dim/4) uint8 bottom-2-bit refinement codes (for Stage-2 rescore).
+ * - out_f_coarse, out_f_fine: n float32 RaBitQ factors for Stage-1 and Stage-2.
+ * - out_proj_mu: optional n float32 centroid projections (if centroid != NULL).
+ * - out_subspace_q14: optional n * rank int16_t subspace projections (if basis_u != NULL && rank > 0).
+ * Returns 0 on success, -1 on error. */
+int rabitq_encode_4bit_split(
+    const float *vecs,
+    size_t n,
+    size_t dim,
+    const float *centroid,
+    const float *basis_u,
+    size_t rank,
+    int use_hadamard,
+    uint8_t *out_hi2,
+    uint8_t *out_lo2,
+    float *out_f_coarse,
+    float *out_f_fine,
+    float *out_proj_mu,
+    int16_t *out_subspace_q14
+);
+
+/* Symmetric per-row int8 quantization of n vectors of dimension dim. */
 int quantize_int8_rows(
     const float *vecs,
     size_t n,
@@ -65,18 +109,8 @@ int quantize_int8_rows(
     float *out_scales
 );
 
-/* Generalized ARM64 NEON / C99 multi-dim (128/256/512/768/1024) 1-bit or 2-bit
- * RaBitQ FastScan with optional orthogonal centroid decomposition, optional
- * Stage-2 int8 rescore, and optional metadata filters.
- *
- * - factors == NULL: uncalibrated asymmetric LUT scan.
- * - factors != NULL: unbiased RaBitQ-calibrated cosine estimation in Stage 1:
- *     est_i = proj_mu[i] * <q_unit, u> + factors[i] * <code_i, P q_perp>
- *   where u = centroid / ||centroid|| and q_perp = q_unit - <q_unit, u> * u
- *   (when centroid != NULL && proj_mu != NULL; otherwise proj_mu term is 0).
- * - int8_vecs == NULL: pure quantized Stage-1 + exact-code Stage-1.5 rescore.
- * - int8_vecs != NULL: Stage-2 NEON vdotq_s32 int8 cosine rescore over cand_k.
- */
+/* Generalized ARM64 NEON / C99 multi-dim (128..1024-d) 1-bit or 2-bit RaBitQ FastScan.
+ * Row-major codes layout (v0.2 API, preserved 100% backward compatible). */
 size_t rabitq_search_topk(
     const uint8_t *codes,
     const float *factors,
@@ -98,6 +132,78 @@ size_t rabitq_search_topk(
     int64_t *out_idx,
     float *out_score,
     uint16_t *scratch
+);
+
+/* v0.3 Pre-Transposed FastScan + Optional Rank-r Subspace + Optional 4-Bit Split or int8 Rescore.
+ *
+ * - packed_codes: pre-transposed 16-vector FastScan blocks from fastscan_pack_blocks().
+ * - bits_per_dim: 1 (1-bit), 2 (2-bit Lloyd-Max), or 4 (2+2 hierarchical 4-bit Lloyd-Max:
+ *     Stage 1 scans packed_codes=hi2 using nested 2-bit centroids, Stage 2 refines with lo2_codes).
+ * - basis_u / subspace_q14 / rank: optional rank-r orthogonal subspace (rank=0 if unused).
+ * - centroid / proj_mu: optional rank-1 centroid (used when rank == 0).
+ * - lo2_codes / f_fine: required when bits_per_dim == 4 for Stage-2 4-bit refinement (row-major).
+ * - int8_vecs: optional Stage-2 int8 rescore (overrides Stage-1.5 / 4-bit rescore when non-NULL).
+ */
+size_t rabitq_search_packed_topk(
+    const uint8_t *packed_codes,
+    const float *factors,
+    const float *proj_mu,
+    const int16_t *subspace_q14,
+    const uint8_t *lo2_codes,
+    const float *f_fine,
+    const int8_t *int8_vecs,
+    const uint8_t *filter_codes,
+    const int16_t *years,
+    size_t n,
+    size_t dim,
+    int bits_per_dim,
+    const float *query_f32,
+    const float *centroid,
+    const float *basis_u,
+    size_t rank,
+    int filter_mode,
+    int min_year,
+    int max_year,
+    int use_hadamard,
+    size_t cand_k,
+    size_t out_k,
+    int64_t *out_idx,
+    float *out_score,
+    uint16_t *scratch
+);
+
+/* v0.3 Multi-Centroid IVF-RaBitQ Pre-Transposed FastScan Search.
+ *
+ * Searches only the top `nprobe` clusters out of `n_lists` spherical k-means partitions.
+ * Each list c stores its vectors contiguously at [list_offsets[c], list_offsets[c+1]) in
+ * reordered ID space (`orig_ids`), and its pre-transposed 16-vector FastScan blocks at
+ * `packed_codes + list_packed_byte_offsets[c]`.
+ *
+ * - bits_per_dim: 1, 2, or 4 (4 = 2+2 hierarchical bit-plane split using lo2_codes & f_fine).
+ * - int8_vecs: optional reordered int8 vectors (NULL => Stage-1.5 / 4-bit rescore).
+ * - out_idx receives ORIGINAL vector IDs mapped via `orig_ids` (or reordered IDs if orig_ids == NULL).
+ */
+size_t rabitq_ivf_search_topk(
+    const float *centroids,
+    size_t n_lists,
+    const uint64_t *list_offsets,
+    const uint64_t *list_packed_byte_offsets,
+    const int64_t *orig_ids,
+    const uint8_t *packed_codes,
+    const float *factors,
+    const float *proj_mu,
+    const uint8_t *lo2_codes,
+    const float *f_fine,
+    const int8_t *int8_vecs,
+    size_t dim,
+    int bits_per_dim,
+    const float *query_f32,
+    size_t nprobe,
+    int use_hadamard,
+    size_t cand_k,
+    size_t out_k,
+    int64_t *out_idx,
+    float *out_score
 );
 
 /* Legacy v0.1 256-d C ABI (preserved 100% backward compatible). */

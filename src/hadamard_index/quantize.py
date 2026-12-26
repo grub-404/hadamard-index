@@ -19,6 +19,51 @@ SUPPORTED_DIMS: tuple[int, ...] = (128, 256, 512, 768, 1024)
 LLOYD2_THRESH = np.array([-0.98159883, 0.0, 0.98159883], dtype=np.float32)
 LLOYD2_LEVELS = np.array([-1.51041761, -0.45278004, 0.45278004, 1.51041761], dtype=np.float32)
 
+# Optimal 4-bit (16-level) Lloyd-Max quantizer for N(0, 1) + nested top-2-bit coarse centroids.
+LLOYD4_THRESH = np.array(
+    [
+        -2.459242,
+        -1.903083,
+        -1.493072,
+        -1.148772,
+        -0.839813,
+        -0.550699,
+        -0.272674,
+        0.0,
+        0.272674,
+        0.550699,
+        0.839813,
+        1.148772,
+        1.493072,
+        1.903083,
+        2.459242,
+    ],
+    dtype=np.float32,
+)
+LLOYD4_LEVELS = np.array(
+    [
+        -2.788768,
+        -2.129715,
+        -1.676451,
+        -1.309694,
+        -0.987851,
+        -0.691775,
+        -0.409623,
+        -0.135725,
+        0.135725,
+        0.409623,
+        0.691775,
+        0.987851,
+        1.309694,
+        1.676451,
+        2.129715,
+        2.788768,
+    ],
+    dtype=np.float32,
+)
+LLOYD4_COARSE = np.array([-1.646070, -0.514689, 0.514689, 1.646070], dtype=np.float32)
+
+_Q14_SCALE = np.float32(16383.0)
 _SPLITMIX_SEED = 0x484144414D415244
 _SIGN_CACHE: dict[int, npt.NDArray[np.float32]] = {}
 _PERM_CACHE: dict[int, npt.NDArray[np.int64]] = {}
@@ -30,6 +75,28 @@ class RaBitQEncoded(NamedTuple):
     codes: npt.NDArray[np.uint8]
     factors: npt.NDArray[np.float32]
     proj_mu: npt.NDArray[np.float32] | None
+
+
+class RaBitQSubspaceEncoded(NamedTuple):
+    """Rank-r orthogonal subspace + residual RaBitQ representation (pre-transposed FastScan blocks + Q14 projections)."""
+
+    packed_codes: npt.NDArray[np.uint8]
+    factors: npt.NDArray[np.float32]
+    subspace_q14: npt.NDArray[np.int16]
+    basis_u: npt.NDArray[np.float32]
+    n: int
+
+
+class RaBitQ4BitSplitEncoded(NamedTuple):
+    """Hierarchical 2+2 = 4-bit Lloyd-Max bit-plane RaBitQ (zero duplicate bits)."""
+
+    packed_hi2: npt.NDArray[np.uint8]
+    lo2_codes: npt.NDArray[np.uint8]
+    f_coarse: npt.NDArray[np.float32]
+    f_fine: npt.NDArray[np.float32]
+    proj_mu: npt.NDArray[np.float32] | None
+    subspace_q14: npt.NDArray[np.int16] | None
+    n: int
 
 
 def _hadamard_mode(hadamard: bool | int) -> int:
@@ -329,3 +396,264 @@ def orthogonal_project(
     if nrm <= 1e-8:
         return q
     return np.asarray(proj / nrm, dtype=np.float32)
+
+
+def fit_principal_subspace(
+    vectors: npt.NDArray[np.float32],
+    *,
+    rank: int = 8,
+    max_samples: int = 16_384,
+    seed: int = 0,
+) -> npt.NDArray[np.float32]:
+    """Fit an orthonormal rank-r principal subspace U of shape (r, D) via SVD on a corpus sample."""
+    arr = np.asarray(vectors, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError("vectors must be a non-empty 2D array of shape (N, D)")
+    if not (1 <= rank <= 32):
+        raise ValueError(f"rank must be in [1, 32], got {rank}")
+    n = int(arr.shape[0])
+    if n > max_samples:
+        rng = np.random.default_rng(seed)
+        idx = rng.choice(n, size=max_samples, replace=False)
+        sample = arr[idx]
+    else:
+        sample = arr
+    norms = np.maximum(np.linalg.norm(sample, axis=1, keepdims=True), np.float32(1e-8))
+    unit = (sample / norms).astype(np.float32)
+    _, _, vt = np.linalg.svd(unit, full_matrices=False)
+    return np.ascontiguousarray(vt[: min(rank, int(vt.shape[0]))], dtype=np.float32)
+
+
+def fastscan_pack_blocks(
+    codes: npt.NDArray[np.uint8],
+    *,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+) -> npt.NDArray[np.uint8]:
+    """Pre-transpose row-major codes (N, B) into 16-vector SIMD FastScan blocks (ceil(N/16), B, 16)."""
+    arr = np.ascontiguousarray(codes, dtype=np.uint8)
+    if arr.ndim != 2:
+        raise ValueError(f"codes must be 2D (N, bytes_per_vec), got shape {arr.shape}")
+    n, bpv = int(arr.shape[0]), int(arr.shape[1])
+    n_blocks = (n + 15) // 16
+    if n_blocks == 0:
+        return np.empty((0, bpv, 16), dtype=np.uint8)
+    if use_native:
+        lib = load_native_lib(cache_dir)
+        if lib is not None:
+            out = np.empty((n_blocks, bpv, 16), dtype=np.uint8)
+            if int(lib.fastscan_pack_blocks(arr.ctypes.data, n, bpv, out.ctypes.data)) == 0:
+                return out
+    pad = n_blocks * 16 - n
+    padded = np.pad(arr, ((0, pad), (0, 0)), mode="constant") if pad > 0 else arr
+    return np.ascontiguousarray(padded.reshape(n_blocks, 16, bpv).transpose(0, 2, 1))
+
+
+def encode_rabitq_subspace(
+    mat: npt.NDArray[np.float32],
+    basis_u: npt.NDArray[np.float32],
+    *,
+    bits_per_dim: int = 1,
+    hadamard: bool | int = 2,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+) -> RaBitQSubspaceEncoded:
+    """Encode (N, D) vectors using rank-r orthogonal subspace U + pre-transposed residual RaBitQ."""
+    arr = np.ascontiguousarray(mat, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    n, dim = int(arr.shape[0]), int(arr.shape[1])
+    if dim not in SUPPORTED_DIMS:
+        raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    if bits_per_dim not in (1, 2):
+        raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+    u = np.ascontiguousarray(basis_u, dtype=np.float32)
+    if u.ndim == 1:
+        u = u[None, :]
+    rank = int(u.shape[0])
+    if not (1 <= rank <= 32) or int(u.shape[1]) != dim:
+        raise ValueError(f"basis_u must have shape (r, {dim}) with 1 <= r <= 32, got {u.shape}")
+    h_mode = _hadamard_mode(hadamard)
+    bpv = dim // 8 if bits_per_dim == 1 else dim // 4
+    if n == 0:
+        return RaBitQSubspaceEncoded(
+            np.empty((0, bpv, 16), dtype=np.uint8),
+            np.empty(0, dtype=np.float32),
+            np.empty((0, rank), dtype=np.int16),
+            u,
+            0,
+        )
+
+    if use_native:
+        lib = load_native_lib(cache_dir)
+        if lib is not None:
+            raw_codes = np.empty((n, bpv), dtype=np.uint8)
+            factors = np.empty(n, dtype=np.float32)
+            sub_q14 = np.empty((n, rank), dtype=np.int16)
+            rc = int(
+                lib.rabitq_encode_subspace(
+                    arr.ctypes.data,
+                    n,
+                    dim,
+                    int(bits_per_dim),
+                    u.ctypes.data,
+                    rank,
+                    h_mode,
+                    raw_codes.ctypes.data,
+                    factors.ctypes.data,
+                    sub_q14.ctypes.data,
+                )
+            )
+            if rc == 0:
+                packed = fastscan_pack_blocks(raw_codes, use_native=True, cache_dir=cache_dir)
+                return RaBitQSubspaceEncoded(packed, factors, sub_q14, u, n)
+
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    valid = norms[:, 0] > 1e-8
+    unit = np.zeros_like(arr)
+    unit[valid] = arr[valid] / norms[valid]
+    proj = (unit @ u.T).astype(np.float32)
+    sub_q14 = np.clip(np.rint(np.clip(proj, -1.0, 1.0) * _Q14_SCALE), -16383, 16383).astype(np.int16)
+    res = (unit - proj @ u).astype(np.float32)
+    rho_sq = np.sum(res * res, axis=1, dtype=np.float32)
+    rho = np.sqrt(rho_sq)
+    nonzero = valid & (rho > 1e-8)
+    rot = hadamard_rotate(res, rounds=h_mode) if h_mode > 0 else res
+    if bits_per_dim == 1:
+        raw_codes = np.packbits((rot > 0.0).astype(np.uint8), axis=1, bitorder="little")
+        l1 = np.sum(np.abs(rot), axis=1, dtype=np.float32)
+        factors = np.where((l1 > 1e-8) & nonzero, rho_sq / np.maximum(l1, 1e-8), 0.0).astype(np.float32)
+    else:
+        z = np.zeros_like(rot)
+        z[nonzero] = rot[nonzero] * (math.sqrt(float(dim)) / rho[nonzero, None])
+        q_idx = np.digitize(z, LLOYD2_THRESH).astype(np.uint8)
+        q_idx[~nonzero] = 0
+        raw_codes = (
+            q_idx[:, 0::4]
+            | (q_idx[:, 1::4] << np.uint8(2))
+            | (q_idx[:, 2::4] << np.uint8(4))
+            | (q_idx[:, 3::4] << np.uint8(6))
+        ).astype(np.uint8)
+        dot_cr = np.sum(LLOYD2_LEVELS[q_idx] * rot, axis=1, dtype=np.float32)
+        factors = np.where(
+            (np.abs(dot_cr) > 1e-8) & nonzero, rho_sq / np.where(np.abs(dot_cr) > 1e-8, dot_cr, 1.0), 0.0
+        ).astype(np.float32)
+    packed = fastscan_pack_blocks(raw_codes, use_native=False)
+    return RaBitQSubspaceEncoded(packed, factors, sub_q14, u, n)
+
+
+def encode_rabitq_4bit_split(
+    mat: npt.NDArray[np.float32],
+    *,
+    centroid: npt.NDArray[np.float32] | None = None,
+    basis_u: npt.NDArray[np.float32] | None = None,
+    hadamard: bool | int = 2,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+) -> RaBitQ4BitSplitEncoded:
+    """Encode (N, D) vectors into hierarchical 2+2 = 4-bit Lloyd-Max bit-plane RaBitQ (zero duplicate bits)."""
+    arr = np.ascontiguousarray(mat, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    n, dim = int(arr.shape[0]), int(arr.shape[1])
+    if dim not in SUPPORTED_DIMS:
+        raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    h_mode = _hadamard_mode(hadamard)
+    bpv = dim // 4
+
+    u: npt.NDArray[np.float32] | None = None
+    rank = 0
+    if basis_u is not None:
+        u = np.ascontiguousarray(basis_u, dtype=np.float32)
+        if u.ndim == 1:
+            u = u[None, :]
+        rank = int(u.shape[0])
+        if not (1 <= rank <= 32) or int(u.shape[1]) != dim:
+            raise ValueError(f"basis_u must have shape (r, {dim}) with 1 <= r <= 32, got {u.shape}")
+    c_arr = (
+        np.ascontiguousarray(centroid, dtype=np.float32).reshape(dim) if (centroid is not None and u is None) else None
+    )
+
+    if n == 0:
+        return RaBitQ4BitSplitEncoded(
+            np.empty((0, bpv, 16), dtype=np.uint8),
+            np.empty((0, bpv), dtype=np.uint8),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32) if c_arr is not None else None,
+            np.empty((0, rank), dtype=np.int16) if u is not None else None,
+            0,
+        )
+
+    if use_native:
+        lib = load_native_lib(cache_dir)
+        if lib is not None:
+            hi2 = np.empty((n, bpv), dtype=np.uint8)
+            lo2 = np.empty((n, bpv), dtype=np.uint8)
+            f_c = np.empty(n, dtype=np.float32)
+            f_f = np.empty(n, dtype=np.float32)
+            pm = np.empty(n, dtype=np.float32) if c_arr is not None else None
+            sq14 = np.empty((n, rank), dtype=np.int16) if u is not None else None
+            rc = int(
+                lib.rabitq_encode_4bit_split(
+                    arr.ctypes.data,
+                    n,
+                    dim,
+                    int(c_arr.ctypes.data) if c_arr is not None else 0,
+                    int(u.ctypes.data) if u is not None else 0,
+                    rank,
+                    h_mode,
+                    hi2.ctypes.data,
+                    lo2.ctypes.data,
+                    f_c.ctypes.data,
+                    f_f.ctypes.data,
+                    int(pm.ctypes.data) if pm is not None else 0,
+                    int(sq14.ctypes.data) if sq14 is not None else 0,
+                )
+            )
+            if rc == 0:
+                packed_hi2 = fastscan_pack_blocks(hi2, use_native=True, cache_dir=cache_dir)
+                return RaBitQ4BitSplitEncoded(packed_hi2, lo2, f_c, f_f, pm, sq14, n)
+
+    if u is not None:
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        valid = norms[:, 0] > 1e-8
+        unit = np.zeros_like(arr)
+        unit[valid] = arr[valid] / norms[valid]
+        proj = (unit @ u.T).astype(np.float32)
+        sq14_py: npt.NDArray[np.int16] | None = np.clip(
+            np.rint(np.clip(proj, -1.0, 1.0) * _Q14_SCALE), -16383, 16383
+        ).astype(np.int16)
+        res = (unit - proj @ u).astype(np.float32)
+        pm_py: npt.NDArray[np.float32] | None = None
+    else:
+        res, valid, pm_py = _normalize_and_decompose(arr, c_arr)
+        sq14_py = None
+
+    rho_sq = np.sum(res * res, axis=1, dtype=np.float32)
+    rho = np.sqrt(rho_sq)
+    nonzero = valid & (rho > 1e-8)
+    rot = hadamard_rotate(res, rounds=h_mode) if h_mode > 0 else res
+    z = np.zeros_like(rot)
+    z[nonzero] = rot[nonzero] * (math.sqrt(float(dim)) / rho[nonzero, None])
+    q4 = np.digitize(z, LLOYD4_THRESH).astype(np.uint8)
+    q4[~nonzero] = 0
+    hi_q = (q4 >> np.uint8(2)).astype(np.uint8)
+    lo_q = (q4 & np.uint8(3)).astype(np.uint8)
+    hi2_raw = (
+        hi_q[:, 0::4] | (hi_q[:, 1::4] << np.uint8(2)) | (hi_q[:, 2::4] << np.uint8(4)) | (hi_q[:, 3::4] << np.uint8(6))
+    ).astype(np.uint8)
+    lo2_raw = (
+        lo_q[:, 0::4] | (lo_q[:, 1::4] << np.uint8(2)) | (lo_q[:, 2::4] << np.uint8(4)) | (lo_q[:, 3::4] << np.uint8(6))
+    ).astype(np.uint8)
+    dot_c = np.sum(LLOYD4_COARSE[hi_q] * rot, axis=1, dtype=np.float32)
+    dot_f = np.sum(LLOYD4_LEVELS[q4] * rot, axis=1, dtype=np.float32)
+    f_c_py = np.where(
+        (np.abs(dot_c) > 1e-8) & nonzero, rho_sq / np.where(np.abs(dot_c) > 1e-8, dot_c, 1.0), 0.0
+    ).astype(np.float32)
+    f_f_py = np.where(
+        (np.abs(dot_f) > 1e-8) & nonzero, rho_sq / np.where(np.abs(dot_f) > 1e-8, dot_f, 1.0), 0.0
+    ).astype(np.float32)
+    return RaBitQ4BitSplitEncoded(
+        fastscan_pack_blocks(hi2_raw, use_native=False), lo2_raw, f_c_py, f_f_py, pm_py, sq14_py, n
+    )

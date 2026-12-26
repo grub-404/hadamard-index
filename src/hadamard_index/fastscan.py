@@ -15,12 +15,21 @@ from hadamard_index.quantize import (
     HADAMARD_ROTATION_V2_TAG,
     LLOYD2_LEVELS,
     LLOYD2_THRESH,
+    LLOYD4_COARSE,
+    LLOYD4_LEVELS,
+    LLOYD4_THRESH,
     SUPPORTED_DIMS,
+    RaBitQ4BitSplitEncoded,
     RaBitQEncoded,
+    RaBitQSubspaceEncoded,
     _hadamard_mode,
     encode_rabitq_1bit,
     encode_rabitq_2bit,
+    encode_rabitq_4bit_split,
+    encode_rabitq_subspace,
+    fastscan_pack_blocks,
     fit_nuisance_subspace,
+    fit_principal_subspace,
     fwht256_rotate,
     hadamard_rotate,
     orthogonal_project,
@@ -34,11 +43,20 @@ __all__ = [
     "HADAMARD_ROTATION_V2_TAG",
     "LLOYD2_LEVELS",
     "LLOYD2_THRESH",
+    "LLOYD4_COARSE",
+    "LLOYD4_LEVELS",
+    "LLOYD4_THRESH",
     "SUPPORTED_DIMS",
+    "RaBitQ4BitSplitEncoded",
     "RaBitQEncoded",
+    "RaBitQSubspaceEncoded",
     "encode_rabitq_1bit",
     "encode_rabitq_2bit",
+    "encode_rabitq_4bit_split",
+    "encode_rabitq_subspace",
+    "fastscan_pack_blocks",
     "fit_nuisance_subspace",
+    "fit_principal_subspace",
     "fused_search_topk",
     "fwht256_rotate",
     "hadamard_rotate",
@@ -49,6 +67,7 @@ __all__ = [
     "pack_bits_256",
     "quantize_int8",
     "quantize_int8_256",
+    "rabitq_search_packed_topk",
     "rabitq_search_topk",
 ]
 
@@ -296,6 +315,196 @@ def rabitq_search_topk(
         vecs = int8_vecs[cand_idx].astype(np.float32)
         norms = np.maximum(np.linalg.norm(vecs, axis=1), 1e-8)
         final_scores = ((vecs @ q_unit) / norms).astype(np.float32, copy=False)
+    else:
+        final_scores = stage1[top_local].astype(np.float32, copy=False)
+
+    want = min(out_k, len(cand_idx))
+    ord_idx = np.argsort(-final_scores)[:want]
+    return cand_idx[ord_idx].astype(np.int64, copy=False), final_scores[ord_idx].astype(np.float32, copy=False)
+
+
+def rabitq_search_packed_topk(
+    packed_codes: npt.NDArray[np.uint8],
+    n: int,
+    q_vec: npt.NDArray[np.float32],
+    cand_k: int,
+    out_k: int,
+    *,
+    dim: int = 256,
+    bits_per_dim: int = 1,
+    factors: npt.NDArray[np.float32] | None = None,
+    proj_mu: npt.NDArray[np.float32] | None = None,
+    subspace_q14: npt.NDArray[np.int16] | None = None,
+    lo2_codes: npt.NDArray[np.uint8] | None = None,
+    f_fine: npt.NDArray[np.float32] | None = None,
+    int8_vecs: npt.NDArray[np.int8] | None = None,
+    centroid: npt.NDArray[np.float32] | None = None,
+    basis_u: npt.NDArray[np.float32] | None = None,
+    filter_codes: npt.NDArray[np.uint8] | None = None,
+    filter_mode: int = -1,
+    years: npt.NDArray[np.int16] | None = None,
+    min_year: int = 0,
+    max_year: int = 0,
+    hadamard: bool | int = 2,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+    scratch: npt.NDArray[np.uint16] | None = None,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+    """Zero-transpose pre-packed FastScan search supporting 1-bit, 2-bit, 4-bit split, and rank-r subspace RaBitQ."""
+    if dim not in SUPPORTED_DIMS:
+        raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    if bits_per_dim not in (1, 2, 4):
+        raise ValueError(f"bits_per_dim must be 1, 2, or 4, got {bits_per_dim}")
+    if n <= 0 or cand_k <= 0 or out_k <= 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    h_mode = _hadamard_mode(hadamard)
+    stage1_bits = 1 if bits_per_dim == 1 else 2
+    bpv = dim // 8 if stage1_bits == 1 else dim // 4
+    packed_c = np.ascontiguousarray(packed_codes, dtype=np.uint8)
+    q_f32 = np.ascontiguousarray(q_vec[:dim], dtype=np.float32)
+    q_norm = float(np.linalg.norm(q_f32))
+    if q_norm <= 1e-8:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+    q_unit = (q_f32 / q_norm).astype(np.float32, copy=False)
+
+    rank = 0
+    basis_c: npt.NDArray[np.float32] | None = None
+    if basis_u is not None and subspace_q14 is not None:
+        basis_c = np.ascontiguousarray(basis_u, dtype=np.float32)
+        if basis_c.ndim == 1:
+            basis_c = basis_c[None, :]
+        rank = int(basis_c.shape[0])
+
+    if use_native:
+        lib = load_native_lib(cache_dir)
+        if lib is not None:
+            _fac, factors_ptr = _c_ptr(factors, np.float32)
+            _pm, proj_ptr = _c_ptr(proj_mu, np.float32)
+            _sq, sq_ptr = _c_ptr(subspace_q14 if rank > 0 else None, np.int16)
+            _lo2, lo2_ptr = _c_ptr(lo2_codes, np.uint8)
+            _ff, ff_ptr = _c_ptr(f_fine, np.float32)
+            _i8, i8_ptr = _c_ptr(int8_vecs, np.int8)
+            _cen, centroid_ptr = _c_ptr(centroid if rank == 0 else None, np.float32, shape=(dim,))
+            _bu, bu_ptr = _c_ptr(basis_c, np.float32)
+            _fc, fc_ptr = _c_ptr(filter_codes if filter_mode != -1 else None, np.uint8)
+            _yr, years_ptr = _c_ptr(years if (min_year > 0 or max_year > 0) else None, np.int16)
+            scratch_ptr = (
+                int(scratch.ctypes.data)
+                if scratch is not None
+                and scratch.dtype == np.uint16
+                and scratch.flags.c_contiguous
+                and scratch.size >= n
+                else 0
+            )
+            want_c = min(cand_k, n)
+            want_out = min(out_k, want_c)
+            out_idx = np.empty(want_out, dtype=np.int64)
+            out_score = np.empty(want_out, dtype=np.float32)
+            written = int(
+                lib.rabitq_search_packed_topk(
+                    packed_c.ctypes.data,
+                    factors_ptr,
+                    proj_ptr,
+                    sq_ptr,
+                    lo2_ptr,
+                    ff_ptr,
+                    i8_ptr,
+                    fc_ptr,
+                    years_ptr,
+                    n,
+                    dim,
+                    int(bits_per_dim),
+                    q_unit.ctypes.data,
+                    centroid_ptr,
+                    bu_ptr,
+                    rank,
+                    int(filter_mode),
+                    int(min_year),
+                    int(max_year),
+                    h_mode,
+                    int(want_c),
+                    int(want_out),
+                    out_idx.ctypes.data,
+                    out_score.ctypes.data,
+                    scratch_ptr,
+                )
+            )
+            return out_idx[:written], out_score[:written]
+
+    # Exact NumPy reference fallback: unpack block-transposed codes back to (N, bpv).
+    mask = np.ones(n, dtype=np.bool_)
+    if filter_codes is not None and filter_mode != -1:
+        if filter_mode == -2:
+            mask &= (filter_codes == 0) | (filter_codes == 6)
+        elif filter_mode == -3:
+            mask &= filter_codes < 7
+        else:
+            mask &= filter_codes == filter_mode
+    if years is not None and (min_year > 0 or max_year > 0):
+        mask &= years > 0
+        if min_year > 0:
+            mask &= years >= min_year
+        if max_year > 0:
+            mask &= years <= max_year
+    pool = np.arange(n, dtype=np.int64) if bool(mask.all()) else np.flatnonzero(mask)
+    if len(pool) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    n_blocks = (n + 15) // 16
+    row_codes = packed_c.reshape(n_blocks, bpv, 16).transpose(0, 2, 1).reshape(n_blocks * 16, bpv)[:n]
+    pool_codes = row_codes[pool]
+    q_for_rot = q_unit
+    base_vec = np.zeros(len(pool), dtype=np.float32)
+    if rank > 0 and basis_c is not None and subspace_q14 is not None:
+        bq = (basis_c @ q_unit).astype(np.float32)
+        q_for_rot = (q_unit - bq @ basis_c).astype(np.float32)
+        base_vec = ((subspace_q14[pool].astype(np.float32) / np.float32(16383.0)) @ bq).astype(np.float32)
+    elif centroid is not None and proj_mu is not None:
+        c_arr = centroid.reshape(dim).astype(np.float32)
+        mu_nrm = float(np.linalg.norm(c_arr))
+        if mu_nrm > 1e-8:
+            mu_hat = (c_arr / np.float32(mu_nrm)).astype(np.float32)
+            b_q = float(np.dot(q_unit, mu_hat))
+            q_for_rot = (q_unit - np.float32(b_q) * mu_hat).astype(np.float32)
+            base_vec = (proj_mu[pool] * np.float32(b_q)).astype(np.float32)
+
+    q_rot = hadamard_rotate(q_for_rot, rounds=h_mode) if h_mode > 0 else q_for_rot
+    if stage1_bits == 1:
+        dots = _decode_code_dot_numpy(pool_codes, q_rot, dim, 1)
+    else:
+        levels2 = LLOYD4_COARSE if bits_per_dim == 4 else LLOYD2_LEVELS
+        q_idx = np.empty((len(pool), dim), dtype=np.uint8)
+        q_idx[:, 0::4] = pool_codes & np.uint8(3)
+        q_idx[:, 1::4] = (pool_codes >> np.uint8(2)) & np.uint8(3)
+        q_idx[:, 2::4] = (pool_codes >> np.uint8(4)) & np.uint8(3)
+        q_idx[:, 3::4] = (pool_codes >> np.uint8(6)) & np.uint8(3)
+        dots = (levels2[q_idx] @ q_rot).astype(np.float32, copy=False)
+
+    if factors is not None:
+        stage1 = (base_vec + factors[pool] * dots).astype(np.float32)
+    else:
+        default_scale = np.float32(
+            1.25331414 / math.sqrt(float(dim)) if stage1_bits == 1 else 1.0 / (0.88253 * math.sqrt(float(dim)))
+        )
+        stage1 = (base_vec + default_scale * dots).astype(np.float32)
+
+    want_c = min(cand_k, len(pool))
+    top_local = np.argpartition(-stage1, want_c - 1)[:want_c]
+    cand_idx = pool[top_local]
+    if int8_vecs is not None:
+        vecs = int8_vecs[cand_idx].astype(np.float32)
+        norms = np.maximum(np.linalg.norm(vecs, axis=1), 1e-8)
+        final_scores = ((vecs @ q_unit) / norms).astype(np.float32, copy=False)
+    elif bits_per_dim == 4 and lo2_codes is not None and f_fine is not None:
+        hi_c = row_codes[cand_idx]
+        lo_c = lo2_codes[cand_idx]
+        q4 = np.empty((len(cand_idx), dim), dtype=np.uint8)
+        for lane in range(4):
+            sh = np.uint8(lane * 2)
+            q4[:, lane::4] = (((hi_c >> sh) & np.uint8(3)) << np.uint8(2)) | ((lo_c >> sh) & np.uint8(3))
+        dots4 = (LLOYD4_LEVELS[q4] @ q_rot).astype(np.float32)
+        final_scores = (base_vec[top_local] + f_fine[cand_idx] * dots4).astype(np.float32)
     else:
         final_scores = stage1[top_local].astype(np.float32, copy=False)
 

@@ -10,9 +10,14 @@ from hadamard_index import (
     HADAMARD_ROTATION_V2_TAG,
     SUPPORTED_DIMS,
     HadamardStore,
+    IVFRaBitQIndex,
     encode_rabitq_1bit,
     encode_rabitq_2bit,
+    encode_rabitq_4bit_split,
+    encode_rabitq_subspace,
+    fastscan_pack_blocks,
     fit_nuisance_subspace,
+    fit_principal_subspace,
     fused_search_topk,
     hadamard_rotate,
     hamming_search_topk,
@@ -22,8 +27,14 @@ from hadamard_index import (
     pack_bits_256,
     quantize_int8,
     quantize_int8_256,
+    rabitq_search_packed_topk,
     rabitq_search_topk,
 )
+
+
+@pytest.fixture(scope="session")
+def native_cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("hadamard_native_cache")
 
 
 def _unit_random(rng: np.random.Generator, n: int, dim: int) -> np.ndarray:
@@ -105,7 +116,7 @@ def test_fit_nuisance_subspace_and_orthonormalize() -> None:
 
 @pytest.mark.parametrize("dim", SUPPORTED_DIMS)
 @pytest.mark.parametrize("rounds", [1, 2])
-def test_hadamard_rotate_orthogonality_and_c_parity(dim: int, rounds: int, tmp_path: Path) -> None:
+def test_hadamard_rotate_orthogonality_and_c_parity(dim: int, rounds: int, native_cache: Path) -> None:
     rng = np.random.default_rng(100 + dim + rounds)
     vecs = _unit_random(rng, 32, dim)
     rot_py = hadamard_rotate(vecs, rounds=rounds)
@@ -113,7 +124,7 @@ def test_hadamard_rotate_orthogonality_and_c_parity(dim: int, rounds: int, tmp_p
     gram_rot = rot_py @ rot_py.T
     assert float(np.max(np.abs(gram_orig - gram_rot))) < 1e-4
 
-    lib = load_native_lib(tmp_path)
+    lib = load_native_lib(native_cache)
     assert lib is not None
     out_c = np.empty(dim, dtype=np.float32)
     v0 = np.ascontiguousarray(vecs[0], dtype=np.float32)
@@ -124,7 +135,7 @@ def test_hadamard_rotate_orthogonality_and_c_parity(dim: int, rounds: int, tmp_p
 
 @pytest.mark.parametrize("dim", [128, 256, 512, 768])
 @pytest.mark.parametrize("bits_per_dim", [1, 2])
-def test_rabitq_encode_and_search_native_vs_numpy_parity(dim: int, bits_per_dim: int, tmp_path: Path) -> None:
+def test_rabitq_encode_and_search_native_vs_numpy_parity(dim: int, bits_per_dim: int, native_cache: Path) -> None:
     rng = np.random.default_rng(700 + dim + bits_per_dim)
     mean_dir = rng.standard_normal(dim).astype(np.float32)
     mean_dir = (mean_dir / np.float32(np.linalg.norm(mean_dir))).astype(np.float32)
@@ -133,10 +144,10 @@ def test_rabitq_encode_and_search_native_vs_numpy_parity(dim: int, bits_per_dim:
     centroid = vecs.mean(axis=0).astype(np.float32)
 
     if bits_per_dim == 1:
-        enc_c = encode_rabitq_1bit(vecs, centroid=centroid, hadamard=2, use_native=True, cache_dir=tmp_path)
+        enc_c = encode_rabitq_1bit(vecs, centroid=centroid, hadamard=2, use_native=True, cache_dir=native_cache)
         enc_py = encode_rabitq_1bit(vecs, centroid=centroid, hadamard=2, use_native=False)
     else:
-        enc_c = encode_rabitq_2bit(vecs, centroid=centroid, hadamard=2, use_native=True, cache_dir=tmp_path)
+        enc_c = encode_rabitq_2bit(vecs, centroid=centroid, hadamard=2, use_native=True, cache_dir=native_cache)
         enc_py = encode_rabitq_2bit(vecs, centroid=centroid, hadamard=2, use_native=False)
 
     # Allow rare 1-ULP float32 rounding flips right on a quantization threshold.
@@ -159,7 +170,7 @@ def test_rabitq_encode_and_search_native_vs_numpy_parity(dim: int, bits_per_dim:
         centroid=centroid,
         hadamard=2,
         use_native=True,
-        cache_dir=tmp_path,
+        cache_dir=native_cache,
     )
     idx_py, sc_py = rabitq_search_topk(
         enc_c.codes,
@@ -180,7 +191,7 @@ def test_rabitq_encode_and_search_native_vs_numpy_parity(dim: int, bits_per_dim:
     assert abs(float(sc_c[0]) - 1.0) < (0.10 if bits_per_dim == 1 else 0.04)
     assert abs(float(sc_c[0]) - float(sc_py[0])) < 1e-3
 
-    i8, _ = quantize_int8(vecs, use_native=True, cache_dir=tmp_path)
+    i8, _ = quantize_int8(vecs, use_native=True, cache_dir=native_cache)
     idx_i8, sc_i8 = rabitq_search_topk(
         enc_c.codes,
         q,
@@ -194,7 +205,7 @@ def test_rabitq_encode_and_search_native_vs_numpy_parity(dim: int, bits_per_dim:
         centroid=centroid,
         hadamard=2,
         use_native=True,
-        cache_dir=tmp_path,
+        cache_dir=native_cache,
     )
     assert int(idx_i8[0]) == 123
     assert float(sc_i8[0]) > 0.99
@@ -291,3 +302,360 @@ def test_100k_vector_neon_scan_speed(tmp_path: Path) -> None:
     assert float(coss[0]) > 0.99
     assert ms < 5.0
     print(f"100k NEON Hadamard scan: {ms:.2f} ms/query")
+
+
+@pytest.mark.parametrize("n", [1, 16, 37, 250])
+@pytest.mark.parametrize("bpv", [16, 32, 64, 192])
+def test_fastscan_pack_blocks_native_vs_numpy(n: int, bpv: int, native_cache: Path) -> None:
+    rng = np.random.default_rng(1000 + n + bpv)
+    codes = rng.integers(0, 256, size=(n, bpv), dtype=np.uint8)
+    packed_c = fastscan_pack_blocks(codes, use_native=True, cache_dir=native_cache)
+    packed_py = fastscan_pack_blocks(codes, use_native=False)
+    assert packed_c.shape == ((n + 15) // 16, bpv, 16)
+    assert np.array_equal(packed_c, packed_py)
+
+
+@pytest.mark.parametrize("dim", [128, 256, 512, 768])
+@pytest.mark.parametrize("bits_per_dim", [1, 2])
+def test_rabitq_packed_search_parity_and_filtering(dim: int, bits_per_dim: int, native_cache: Path) -> None:
+    rng = np.random.default_rng(2000 + dim + bits_per_dim)
+    n = 333  # Intentionally non-multiple of 16 to test tail masking.
+    vecs = _unit_random(rng, n, dim)
+    centroid = vecs.mean(axis=0).astype(np.float32)
+
+    enc = (
+        encode_rabitq_1bit(vecs, centroid=centroid, hadamard=2, cache_dir=native_cache)
+        if bits_per_dim == 1
+        else encode_rabitq_2bit(vecs, centroid=centroid, hadamard=2, cache_dir=native_cache)
+    )
+    packed = fastscan_pack_blocks(enc.codes, cache_dir=native_cache)
+    q = vecs[71]
+
+    idx_row, sc_row = rabitq_search_topk(
+        enc.codes,
+        q,
+        64,
+        10,
+        dim=dim,
+        bits_per_dim=bits_per_dim,
+        factors=enc.factors,
+        proj_mu=enc.proj_mu,
+        centroid=centroid,
+        hadamard=2,
+        cache_dir=native_cache,
+    )
+    idx_pk_c, sc_pk_c = rabitq_search_packed_topk(
+        packed,
+        n,
+        q,
+        64,
+        10,
+        dim=dim,
+        bits_per_dim=bits_per_dim,
+        factors=enc.factors,
+        proj_mu=enc.proj_mu,
+        centroid=centroid,
+        hadamard=2,
+        use_native=True,
+        cache_dir=native_cache,
+    )
+    idx_pk_py, sc_pk_py = rabitq_search_packed_topk(
+        packed,
+        n,
+        q,
+        64,
+        10,
+        dim=dim,
+        bits_per_dim=bits_per_dim,
+        factors=enc.factors,
+        proj_mu=enc.proj_mu,
+        centroid=centroid,
+        hadamard=2,
+        use_native=False,
+    )
+
+    assert int(idx_pk_c[0]) == 71
+    assert int(idx_pk_py[0]) == 71
+    assert np.array_equal(idx_pk_c, idx_row)
+    assert float(np.max(np.abs(sc_pk_c - sc_row))) < 1e-5
+    assert abs(float(sc_pk_c[0]) - float(sc_pk_py[0])) < 1e-3
+
+    # Metadata filtering parity (filter_codes + year range).
+    filter_codes = (np.arange(n) % 4).astype(np.uint8)
+    years = (2018 + (np.arange(n) % 8)).astype(np.int16)
+    idx_f_c, sc_f_c = rabitq_search_packed_topk(
+        packed,
+        n,
+        q,
+        64,
+        10,
+        dim=dim,
+        bits_per_dim=bits_per_dim,
+        factors=enc.factors,
+        proj_mu=enc.proj_mu,
+        centroid=centroid,
+        filter_codes=filter_codes,
+        filter_mode=int(filter_codes[71]),
+        years=years,
+        min_year=2021,
+        max_year=2025,
+        hadamard=2,
+        use_native=True,
+        cache_dir=native_cache,
+    )
+    idx_f_py, sc_f_py = rabitq_search_packed_topk(
+        packed,
+        n,
+        q,
+        64,
+        10,
+        dim=dim,
+        bits_per_dim=bits_per_dim,
+        factors=enc.factors,
+        proj_mu=enc.proj_mu,
+        centroid=centroid,
+        filter_codes=filter_codes,
+        filter_mode=int(filter_codes[71]),
+        years=years,
+        min_year=2021,
+        max_year=2025,
+        hadamard=2,
+        use_native=False,
+    )
+    assert len(idx_f_c) > 0
+    assert all(int(filter_codes[i]) == int(filter_codes[71]) for i in idx_f_c)
+    assert all(2021 <= int(years[i]) <= 2025 for i in idx_f_c)
+    assert np.array_equal(idx_f_c[:5], idx_f_py[:5])
+    assert float(np.max(np.abs(sc_f_c[:5] - sc_f_py[:5]))) < 1e-3
+
+
+def test_rabitq_subspace_encode_and_search_anisotropic(native_cache: Path) -> None:
+    rng = np.random.default_rng(31415)
+    n, dim, rank = 1500, 256, 8
+    mean_dir = _unit_random(rng, 1, dim)[0]
+    spectrum = (np.arange(1, dim + 1, dtype=np.float32) ** np.float32(-0.55)).astype(np.float32)
+    spectrum[:8] *= np.float32(3.0)
+    spectrum = (spectrum / np.float32(np.linalg.norm(spectrum))).astype(np.float32)
+    raw = (rng.standard_normal((n, dim)).astype(np.float32) * spectrum[None, :]).astype(np.float32)
+    vecs = (np.float32(0.68) * mean_dir[None, :] + np.float32(1.05) * raw).astype(np.float32)
+    vecs = (vecs / np.linalg.norm(vecs, axis=1, keepdims=True)).astype(np.float32)
+
+    basis = fit_principal_subspace(vecs, rank=rank)
+    assert basis.shape == (rank, dim)
+    gram = basis @ basis.T
+    assert float(np.max(np.abs(gram - np.eye(rank, dtype=np.float32)))) < 1e-4
+
+    enc_c = encode_rabitq_subspace(vecs, basis, bits_per_dim=1, hadamard=2, use_native=True, cache_dir=native_cache)
+    enc_py = encode_rabitq_subspace(vecs, basis, bits_per_dim=1, hadamard=2, use_native=False)
+    assert float(np.mean(enc_c.packed_codes == enc_py.packed_codes)) > 0.999
+    assert float(np.max(np.abs(enc_c.factors - enc_py.factors))) < 1e-4
+    assert int(np.max(np.abs(enc_c.subspace_q14.astype(np.int32) - enc_py.subspace_q14.astype(np.int32)))) <= 1
+
+    q = vecs[100]
+    true_cos = vecs @ q
+    idx_c, sc_c = rabitq_search_packed_topk(
+        enc_c.packed_codes,
+        n,
+        q,
+        n,
+        n,
+        dim=dim,
+        bits_per_dim=1,
+        factors=enc_c.factors,
+        subspace_q14=enc_c.subspace_q14,
+        basis_u=basis,
+        hadamard=2,
+        use_native=True,
+        cache_dir=native_cache,
+    )
+    idx_py, sc_py = rabitq_search_packed_topk(
+        enc_c.packed_codes,
+        n,
+        q,
+        n,
+        n,
+        dim=dim,
+        bits_per_dim=1,
+        factors=enc_c.factors,
+        subspace_q14=enc_c.subspace_q14,
+        basis_u=basis,
+        hadamard=2,
+        use_native=False,
+    )
+    assert int(idx_c[0]) == 100
+    assert int(idx_py[0]) == 100
+    assert abs(float(sc_c[0]) - float(sc_py[0])) < 1e-3
+    rmse_sub = float(np.sqrt(np.mean((sc_c - true_cos[idx_c]) ** 2)))
+
+    # Compare against rank-1 centroid RaBitQ on the same anisotropic distribution.
+    centroid = vecs.mean(axis=0).astype(np.float32)
+    e1 = encode_rabitq_1bit(vecs, centroid=centroid, hadamard=2, cache_dir=native_cache)
+    idx1, s1 = rabitq_search_topk(
+        e1.codes,
+        q,
+        n,
+        n,
+        dim=dim,
+        bits_per_dim=1,
+        factors=e1.factors,
+        proj_mu=e1.proj_mu,
+        centroid=centroid,
+        hadamard=2,
+        cache_dir=native_cache,
+    )
+    rmse_c1 = float(np.sqrt(np.mean((s1 - true_cos[idx1]) ** 2)))
+    assert rmse_sub < 0.015
+    assert rmse_sub < rmse_c1 * 0.55
+
+
+@pytest.mark.parametrize("dim", [128, 256, 512, 768])
+def test_rabitq_4bit_split_hierarchical_search(dim: int, native_cache: Path) -> None:
+    rng = np.random.default_rng(4000 + dim)
+    n = 600
+    vecs = _unit_random(rng, n, dim)
+    centroid = vecs.mean(axis=0).astype(np.float32)
+
+    enc_c = encode_rabitq_4bit_split(vecs, centroid=centroid, hadamard=2, use_native=True, cache_dir=native_cache)
+    enc_py = encode_rabitq_4bit_split(vecs, centroid=centroid, hadamard=2, use_native=False)
+    assert float(np.mean(enc_c.packed_hi2 == enc_py.packed_hi2)) > 0.998
+    assert float(np.mean(enc_c.lo2_codes == enc_py.lo2_codes)) > 0.998
+    assert float(np.median(np.abs(enc_c.f_coarse - enc_py.f_coarse))) < 1e-6
+    assert float(np.max(np.abs(enc_c.f_coarse - enc_py.f_coarse))) < 5e-4
+    assert float(np.median(np.abs(enc_c.f_fine - enc_py.f_fine))) < 1e-6
+    assert float(np.max(np.abs(enc_c.f_fine - enc_py.f_fine))) < 5e-4
+
+    q = vecs[88]
+    true_cos = vecs @ q
+    idx_c, sc_c = rabitq_search_packed_topk(
+        enc_c.packed_hi2,
+        n,
+        q,
+        128,
+        20,
+        dim=dim,
+        bits_per_dim=4,
+        factors=enc_c.f_coarse,
+        proj_mu=enc_c.proj_mu,
+        lo2_codes=enc_c.lo2_codes,
+        f_fine=enc_c.f_fine,
+        centroid=centroid,
+        hadamard=2,
+        use_native=True,
+        cache_dir=native_cache,
+    )
+    idx_py, sc_py = rabitq_search_packed_topk(
+        enc_c.packed_hi2,
+        n,
+        q,
+        128,
+        20,
+        dim=dim,
+        bits_per_dim=4,
+        factors=enc_c.f_coarse,
+        proj_mu=enc_c.proj_mu,
+        lo2_codes=enc_c.lo2_codes,
+        f_fine=enc_c.f_fine,
+        centroid=centroid,
+        hadamard=2,
+        use_native=False,
+    )
+    assert int(idx_c[0]) == 88
+    assert int(idx_py[0]) == 88
+    assert abs(float(sc_c[0]) - float(sc_py[0])) < 1e-3
+    rmse4 = float(np.sqrt(np.mean((sc_c - true_cos[idx_c]) ** 2)))
+    assert rmse4 < 0.012
+
+
+def test_rabitq_4bit_split_with_subspace(native_cache: Path) -> None:
+    rng = np.random.default_rng(4242)
+    n, dim, rank = 800, 256, 8
+    vecs = _unit_random(rng, n, dim)
+    basis = fit_principal_subspace(vecs, rank=rank)
+    enc = encode_rabitq_4bit_split(vecs, basis_u=basis, hadamard=2, use_native=True, cache_dir=native_cache)
+    assert enc.subspace_q14 is not None
+    assert enc.proj_mu is None
+
+    q = vecs[19]
+    idx_c, sc_c = rabitq_search_packed_topk(
+        enc.packed_hi2,
+        n,
+        q,
+        128,
+        10,
+        dim=dim,
+        bits_per_dim=4,
+        factors=enc.f_coarse,
+        subspace_q14=enc.subspace_q14,
+        lo2_codes=enc.lo2_codes,
+        f_fine=enc.f_fine,
+        basis_u=basis,
+        hadamard=2,
+        use_native=True,
+        cache_dir=native_cache,
+    )
+    idx_py, sc_py = rabitq_search_packed_topk(
+        enc.packed_hi2,
+        n,
+        q,
+        128,
+        10,
+        dim=dim,
+        bits_per_dim=4,
+        factors=enc.f_coarse,
+        subspace_q14=enc.subspace_q14,
+        lo2_codes=enc.lo2_codes,
+        f_fine=enc.f_fine,
+        basis_u=basis,
+        hadamard=2,
+        use_native=False,
+    )
+    assert int(idx_c[0]) == 19
+    assert int(idx_py[0]) == 19
+    assert abs(float(sc_c[0]) - 1.0) < 0.015
+    assert abs(float(sc_c[0]) - float(sc_py[0])) < 1e-3
+
+
+@pytest.mark.parametrize(
+    ("bits_per_dim", "store_int8", "min_recall"),
+    [
+        (1, True, 0.95),
+        (2, False, 0.72),
+        (4, False, 0.90),
+    ],
+)
+def test_ivf_rabitq_index_modes(bits_per_dim: int, store_int8: bool, min_recall: float, native_cache: Path) -> None:
+    rng = np.random.default_rng(5000 + bits_per_dim * 10 + int(store_int8))
+    n, dim, n_clusters = 4000, 256, 16
+    centers = _unit_random(rng, n_clusters, dim)
+    assign = rng.integers(0, n_clusters, size=n)
+    noise = _unit_random(rng, n, dim)
+    corpus = (centers[assign] + np.float32(0.55) * noise).astype(np.float32)
+    corpus = (corpus / np.linalg.norm(corpus, axis=1, keepdims=True)).astype(np.float32)
+
+    ivf = IVFRaBitQIndex.build(
+        corpus,
+        n_lists=n_clusters,
+        bits_per_dim=bits_per_dim,
+        store_int8=store_int8,
+        hadamard=2,
+        n_iter=10,
+        seed=42,
+        cache_dir=native_cache,
+    )
+    assert ivf.n == n
+    assert ivf.bytes_per_vector > 0.0
+
+    # Exact self-hit check + Recall@10 over 20 noisy queries.
+    idx0, sc0 = ivf.search(corpus[321], out_k=5, nprobe=6, cand_k=128, cache_dir=native_cache)
+    assert int(idx0[0]) == 321
+    assert float(sc0[0]) > 0.92
+
+    recalls: list[float] = []
+    for qi in range(20):
+        q = corpus[qi * 100] + np.float32(0.25) * _unit_random(rng, 1, dim)[0]
+        q = (q / np.float32(np.linalg.norm(q))).astype(np.float32)
+        sims = corpus @ q
+        gt10 = set(np.argsort(-sims)[:10].tolist())
+        pred, _ = ivf.search(q, out_k=10, nprobe=6, cand_k=128, cache_dir=native_cache)
+        recalls.append(len(gt10 & set(pred.tolist())) / 10.0)
+    assert float(np.mean(recalls)) >= min_recall

@@ -53,6 +53,15 @@ def _bind_abi(lib: Any) -> None:
     lib.rabitq_encode_2bit.argtypes = [p, sz, sz, p, ci, p, p, p]
     lib.rabitq_encode_2bit.restype = ci
 
+    lib.fastscan_pack_blocks.argtypes = [p, sz, sz, p]
+    lib.fastscan_pack_blocks.restype = ci
+
+    lib.rabitq_encode_subspace.argtypes = [p, sz, sz, ci, p, sz, ci, p, p, p]
+    lib.rabitq_encode_subspace.restype = ci
+
+    lib.rabitq_encode_4bit_split.argtypes = [p, sz, sz, p, p, sz, ci, p, p, p, p, p, p]
+    lib.rabitq_encode_4bit_split.restype = ci
+
     lib.quantize_int8_rows.argtypes = [p, sz, sz, p, p]
     lib.quantize_int8_rows.restype = ci
 
@@ -79,6 +88,59 @@ def _bind_abi(lib: Any) -> None:
         p,
     ]
     lib.rabitq_search_topk.restype = sz
+
+    lib.rabitq_search_packed_topk.argtypes = [
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        sz,
+        sz,
+        ci,
+        p,
+        p,
+        p,
+        sz,
+        ci,
+        ci,
+        ci,
+        ci,
+        sz,
+        sz,
+        p,
+        p,
+        p,
+    ]
+    lib.rabitq_search_packed_topk.restype = sz
+
+    lib.rabitq_ivf_search_topk.argtypes = [
+        p,
+        sz,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        sz,
+        ci,
+        p,
+        sz,
+        ci,
+        sz,
+        sz,
+        p,
+        p,
+    ]
+    lib.rabitq_ivf_search_topk.restype = sz
 
     lib.hamming_topk_u64.argtypes = [p, p, sz, p, ci, sz, p, p, p]
     lib.hamming_topk_u64.restype = sz

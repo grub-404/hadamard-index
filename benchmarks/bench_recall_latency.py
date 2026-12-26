@@ -28,11 +28,17 @@ import numpy as np
 import numpy.typing as npt
 
 from hadamard_index import (
+    IVFRaBitQIndex,
     encode_rabitq_1bit,
     encode_rabitq_2bit,
+    encode_rabitq_4bit_split,
+    encode_rabitq_subspace,
+    fastscan_pack_blocks,
+    fit_principal_subspace,
     hamming_search_topk,
     native_scan_available,
     quantize_int8,
+    rabitq_search_packed_topk,
     rabitq_search_topk,
 )
 
@@ -172,9 +178,52 @@ def bench_scenario(
     enc_r1_unc = encode_rabitq_1bit(corpus, centroid=None, hadamard=2)
     enc_r1_cen = encode_rabitq_1bit(corpus, centroid=centroid, hadamard=2)
     enc_r2_cen = encode_rabitq_2bit(corpus, centroid=centroid, hadamard=2)
+    packed_r1_cen = fastscan_pack_blocks(enc_r1_cen.codes)
+    packed_r2_cen = fastscan_pack_blocks(enc_r2_cen.codes)
+    basis8 = fit_principal_subspace(corpus, rank=8, max_samples=16_384, seed=seed)
+    enc_sub8_1b = encode_rabitq_subspace(corpus, basis8, bits_per_dim=1, hadamard=2)
+    enc_sub8_2b = encode_rabitq_subspace(corpus, basis8, bits_per_dim=2, hadamard=2)
+    enc_4b_cen = encode_rabitq_4bit_split(corpus, centroid=centroid, hadamard=2)
+    enc_4b_sub8 = encode_rabitq_4bit_split(corpus, basis_u=basis8, hadamard=2)
     i8_vecs, _ = quantize_int8(corpus)
 
     rows: list[BenchRow] = []
+
+    def _record_row(
+        name: str,
+        bytes_per_vec: int,
+        eff_cand_k: int,
+        r10_list: list[float],
+        r20_list: list[float],
+        r128_list: list[float],
+        sq_errs: list[float],
+        lat_ms: list[float],
+    ) -> None:
+        p50 = float(np.percentile(lat_ms, 50))
+        p95 = float(np.percentile(lat_ms, 95))
+        rmse = float(np.sqrt(np.mean(sq_errs))) if sq_errs else float("nan")
+        row = BenchRow(
+            dataset=dataset,
+            n=n,
+            dim=dim,
+            method=name,
+            bytes_per_vec=bytes_per_vec,
+            total_mb=round((n * bytes_per_vec) / (1024.0 * 1024.0), 2),
+            cand_k=eff_cand_k,
+            recall_at_10=round(float(np.mean(r10_list)), 4),
+            recall_at_20=round(float(np.mean(r20_list)), 4),
+            stage1_recall_at_128=round(float(np.mean(r128_list)), 4),
+            cos_rmse_top20=round(rmse, 4) if not np.isnan(rmse) else -1.0,
+            p50_ms=round(p50, 3),
+            p95_ms=round(p95, 3),
+            qps=round(1000.0 / max(p50, 1e-6), 1),
+        )
+        rows.append(row)
+        print(
+            f"  {row.method:40s} | {row.bytes_per_vec:4d} B/v | R@10={row.recall_at_10:6.3f} "
+            f"| R@20={row.recall_at_20:6.3f} | S1@128={row.stage1_recall_at_128:6.3f} "
+            f"| RMSE={row.cos_rmse_top20:6.4f} | p50={row.p50_ms:6.3f} ms"
+        )
 
     def eval_method(
         name: str,
@@ -262,30 +311,140 @@ def bench_scenario(
                 true_c = corpus[idx] @ q
                 sq_errs.append(float(np.mean((sc - true_c) ** 2)))
 
-        p50 = float(np.percentile(lat_ms, 50))
-        p95 = float(np.percentile(lat_ms, 95))
-        rmse = float(np.sqrt(np.mean(sq_errs))) if sq_errs else float("nan")
-        row = BenchRow(
-            dataset=dataset,
-            n=n,
+        _record_row(name, bytes_per_vec, eff_cand_k, r10_list, r20_list, r128_list, sq_errs, lat_ms)
+
+    def eval_packed(
+        name: str,
+        bytes_per_vec: int,
+        packed_codes: npt.NDArray[np.uint8],
+        bits_per_dim: int,
+        factors: npt.NDArray[np.float32] | None,
+        proj_mu: npt.NDArray[np.float32] | None = None,
+        subspace_q14: npt.NDArray[np.int16] | None = None,
+        basis_u: npt.NDArray[np.float32] | None = None,
+        lo2_codes: npt.NDArray[np.uint8] | None = None,
+        f_fine: npt.NDArray[np.float32] | None = None,
+        int8_v: npt.NDArray[np.int8] | None = None,
+        cent: npt.NDArray[np.float32] | None = None,
+        hadamard: int = 2,
+        eff_cand_k: int = cand_k,
+    ) -> None:
+        _ = rabitq_search_packed_topk(
+            packed_codes,
+            n,
+            queries[0],
+            eff_cand_k,
+            20,
             dim=dim,
-            method=name,
-            bytes_per_vec=bytes_per_vec,
-            total_mb=round((n * bytes_per_vec) / (1024.0 * 1024.0), 2),
-            cand_k=eff_cand_k,
-            recall_at_10=round(float(np.mean(r10_list)), 4),
-            recall_at_20=round(float(np.mean(r20_list)), 4),
-            stage1_recall_at_128=round(float(np.mean(r128_list)), 4),
-            cos_rmse_top20=round(rmse, 4) if not np.isnan(rmse) else -1.0,
-            p50_ms=round(p50, 3),
-            p95_ms=round(p95, 3),
-            qps=round(1000.0 / max(p50, 1e-6), 1),
+            bits_per_dim=bits_per_dim,
+            factors=factors,
+            proj_mu=proj_mu,
+            subspace_q14=subspace_q14,
+            lo2_codes=lo2_codes,
+            f_fine=f_fine,
+            int8_vecs=int8_v,
+            centroid=cent,
+            basis_u=basis_u,
+            hadamard=hadamard,
+            scratch=scratch,
         )
-        rows.append(row)
-        print(
-            f"  {row.method:38s} | {row.bytes_per_vec:4d} B/v | R@10={row.recall_at_10:6.3f} "
-            f"| R@20={row.recall_at_20:6.3f} | S1@128={row.stage1_recall_at_128:6.3f} "
-            f"| RMSE={row.cos_rmse_top20:6.4f} | p50={row.p50_ms:6.3f} ms"
+
+        lat_ms: list[float] = []
+        r10_list: list[float] = []
+        r20_list: list[float] = []
+        r128_list: list[float] = []
+        sq_errs: list[float] = []
+
+        for qi in range(n_queries):
+            q = queries[qi]
+            t0 = time.perf_counter()
+            idx, sc = rabitq_search_packed_topk(
+                packed_codes,
+                n,
+                q,
+                eff_cand_k,
+                20,
+                dim=dim,
+                bits_per_dim=bits_per_dim,
+                factors=factors,
+                proj_mu=proj_mu,
+                subspace_q14=subspace_q14,
+                lo2_codes=lo2_codes,
+                f_fine=f_fine,
+                int8_vecs=int8_v,
+                centroid=cent,
+                basis_u=basis_u,
+                hadamard=hadamard,
+                scratch=scratch,
+            )
+            lat_ms.append((time.perf_counter() - t0) * 1000.0)
+
+            r10_list.append(_recall(idx, gt_idx[qi], 10))
+            r20_list.append(_recall(idx, gt_idx[qi], 20))
+
+            s1_idx, _ = rabitq_search_packed_topk(
+                packed_codes,
+                n,
+                q,
+                128,
+                128,
+                dim=dim,
+                bits_per_dim=bits_per_dim,
+                factors=factors,
+                proj_mu=proj_mu,
+                subspace_q14=subspace_q14,
+                lo2_codes=None,
+                f_fine=None,
+                int8_vecs=None,
+                centroid=cent,
+                basis_u=basis_u,
+                hadamard=hadamard,
+                scratch=scratch,
+            )
+            r128_list.append(len(set(s1_idx.tolist()) & set(gt_idx[qi, :10].tolist())) / 10.0)
+            if len(idx) > 0:
+                true_c = corpus[idx] @ q
+                sq_errs.append(float(np.mean((sc - true_c) ** 2)))
+
+        _record_row(name, bytes_per_vec, eff_cand_k, r10_list, r20_list, r128_list, sq_errs, lat_ms)
+
+    def eval_ivf(
+        name: str,
+        ivf_index: IVFRaBitQIndex,
+        nprobe: int,
+        eff_cand_k: int = cand_k,
+    ) -> None:
+        _ = ivf_index.search(queries[0], out_k=20, nprobe=nprobe, cand_k=eff_cand_k)
+        lat_ms: list[float] = []
+        r10_list: list[float] = []
+        r20_list: list[float] = []
+        r128_list: list[float] = []
+        sq_errs: list[float] = []
+
+        for qi in range(n_queries):
+            q = queries[qi]
+            t0 = time.perf_counter()
+            idx, sc = ivf_index.search(q, out_k=20, nprobe=nprobe, cand_k=eff_cand_k)
+            lat_ms.append((time.perf_counter() - t0) * 1000.0)
+
+            r10_list.append(_recall(idx, gt_idx[qi], 10))
+            r20_list.append(_recall(idx, gt_idx[qi], 20))
+
+            s1_idx, _ = ivf_index.search(q, out_k=128, nprobe=nprobe, cand_k=128)
+            r128_list.append(len(set(s1_idx.tolist()) & set(gt_idx[qi, :10].tolist())) / 10.0)
+            if len(idx) > 0:
+                true_c = corpus[idx] @ q
+                sq_errs.append(float(np.mean((sc - true_c) ** 2)))
+
+        _record_row(
+            name,
+            round(ivf_index.bytes_per_vector),
+            eff_cand_k,
+            r10_list,
+            r20_list,
+            r128_list,
+            sq_errs,
+            lat_ms,
         )
 
     b1 = dim // 8
@@ -345,6 +504,94 @@ def bench_scenario(
         centroid,
         hadamard=2,
     )
+
+    # --- v0.3 SOTA Pre-transposed, Rank-8 Subspace, Hierarchical 4-bit Split, and IVF-RaBitQ ---
+    eval_packed(
+        "1-bit RaBitQ-v3 Packed (orth-cen)",
+        b1 + 8,
+        packed_r1_cen,
+        1,
+        enc_r1_cen.factors,
+        proj_mu=enc_r1_cen.proj_mu,
+        cent=centroid,
+    )
+    eval_packed(
+        "1-bit PCA-8 Subspace RaBitQ-v3",
+        b1 + 4 + 16,
+        enc_sub8_1b.packed_codes,
+        1,
+        enc_sub8_1b.factors,
+        subspace_q14=enc_sub8_1b.subspace_q14,
+        basis_u=basis8,
+    )
+    eval_packed(
+        "2-bit RaBitQ-v3 Packed (orth-cen)",
+        b2 + 8,
+        packed_r2_cen,
+        2,
+        enc_r2_cen.factors,
+        proj_mu=enc_r2_cen.proj_mu,
+        cent=centroid,
+    )
+    eval_packed(
+        "2-bit PCA-8 Subspace RaBitQ-v3",
+        b2 + 4 + 16,
+        enc_sub8_2b.packed_codes,
+        2,
+        enc_sub8_2b.factors,
+        subspace_q14=enc_sub8_2b.subspace_q14,
+        basis_u=basis8,
+    )
+    eval_packed(
+        "4-bit Split (2+2) RaBitQ-v3 (orth)",
+        2 * b2 + 12,
+        enc_4b_cen.packed_hi2,
+        4,
+        enc_4b_cen.f_coarse,
+        proj_mu=enc_4b_cen.proj_mu,
+        lo2_codes=enc_4b_cen.lo2_codes,
+        f_fine=enc_4b_cen.f_fine,
+        cent=centroid,
+    )
+    eval_packed(
+        "4-bit Split (2+2) PCA-8 RaBitQ-v3",
+        2 * b2 + 8 + 16,
+        enc_4b_sub8.packed_hi2,
+        4,
+        enc_4b_sub8.f_coarse,
+        subspace_q14=enc_4b_sub8.subspace_q14,
+        lo2_codes=enc_4b_sub8.lo2_codes,
+        f_fine=enc_4b_sub8.f_fine,
+        basis_u=basis8,
+    )
+    eval_packed(
+        "1-bit RaBitQ-v3 Packed + int8",
+        b1 + 8 + dim,
+        packed_r1_cen,
+        1,
+        enc_r1_cen.factors,
+        proj_mu=enc_r1_cen.proj_mu,
+        int8_v=i8_vecs,
+        cent=centroid,
+    )
+    eval_packed(
+        "2-bit RaBitQ-v3 Packed + int8",
+        b2 + 8 + dim,
+        packed_r2_cen,
+        2,
+        enc_r2_cen.factors,
+        proj_mu=enc_r2_cen.proj_mu,
+        int8_v=i8_vecs,
+        cent=centroid,
+    )
+
+    if dataset in ("clustered", "anisotropic"):
+        n_lists = 64 if n <= 100_000 else 128
+        nprobe = 12 if n <= 100_000 else 16
+        ivf_4b = IVFRaBitQIndex.build(corpus, n_lists=n_lists, bits_per_dim=4, store_int8=False, seed=seed)
+        eval_ivf(f"IVF-{n_lists} (p={nprobe}) 4-bit Split", ivf_4b, nprobe=nprobe)
+        ivf_1b_i8 = IVFRaBitQIndex.build(corpus, n_lists=n_lists, bits_per_dim=1, store_int8=True, seed=seed)
+        eval_ivf(f"IVF-{n_lists} (p={nprobe}) 1-bit + int8", ivf_1b_i8, nprobe=nprobe)
     return rows
 
 

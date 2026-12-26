@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hadamard-index"
-version = "0.2.0"
-description = "Zero-bloat ARM64 NEON Matryoshka Hadamard 1-bit/2-bit Lloyd-Max RaBitQ + int8 + SQLite FTS5 hybrid vector store"
+version = "0.3.0"
+description = "Zero-bloat ARM64 NEON Matryoshka Hadamard 1/2/4-bit Lloyd-Max RaBitQ, PCA Subspace, IVF-RaBitQ + int8 + SQLite FTS5 hybrid vector store"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
