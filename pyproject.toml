@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hadamard-index"
+version = "0.2.0"
+description = "Zero-bloat ARM64 NEON Matryoshka Hadamard 1-bit/2-bit Lloyd-Max RaBitQ + int8 + SQLite FTS5 hybrid vector store"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+keywords = ["vector-search", "hadamard", "rabitq", "quantization", "arm64", "neon", "sqlite", "fts5", "ann"]
+dependencies = ["numpy>=1.26"]
+
+[project.urls]
+Homepage = "https://github.com/grub-404/hadamard-index"
+Repository = "https://github.com/grub-404/hadamard-index"
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.8", "mypy>=1.11"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hadamard_index"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true

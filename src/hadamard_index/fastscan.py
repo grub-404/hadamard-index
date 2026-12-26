@@ -1,0 +1,345 @@
+"""ARM64 NEON / C99 Matryoshka (128..1024-d) 1-bit/2-bit RaBitQ + int8 top-k search."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+
+from hadamard_index._native import load_native_lib, native_scan_available
+from hadamard_index.quantize import (
+    HADAMARD_ROTATION_TAG,
+    HADAMARD_ROTATION_V2_TAG,
+    LLOYD2_LEVELS,
+    LLOYD2_THRESH,
+    SUPPORTED_DIMS,
+    RaBitQEncoded,
+    _hadamard_mode,
+    encode_rabitq_1bit,
+    encode_rabitq_2bit,
+    fit_nuisance_subspace,
+    fwht256_rotate,
+    hadamard_rotate,
+    orthogonal_project,
+    pack_bits_256,
+    quantize_int8,
+    quantize_int8_256,
+)
+
+__all__ = [
+    "HADAMARD_ROTATION_TAG",
+    "HADAMARD_ROTATION_V2_TAG",
+    "LLOYD2_LEVELS",
+    "LLOYD2_THRESH",
+    "SUPPORTED_DIMS",
+    "RaBitQEncoded",
+    "encode_rabitq_1bit",
+    "encode_rabitq_2bit",
+    "fit_nuisance_subspace",
+    "fused_search_topk",
+    "fwht256_rotate",
+    "hadamard_rotate",
+    "hamming_search_topk",
+    "load_native_lib",
+    "native_scan_available",
+    "orthogonal_project",
+    "pack_bits_256",
+    "quantize_int8",
+    "quantize_int8_256",
+    "rabitq_search_topk",
+]
+
+_POPCNT16: npt.NDArray[np.uint8] | None = None
+
+
+def _popcnt16() -> npt.NDArray[np.uint8]:
+    global _POPCNT16
+    if _POPCNT16 is None:
+        _POPCNT16 = np.array([i.bit_count() for i in range(65536)], dtype=np.uint8)
+    return _POPCNT16
+
+
+def _c_ptr(
+    arr: npt.NDArray[Any] | None,
+    dtype: Any,
+    *,
+    shape: tuple[int, ...] | None = None,
+) -> tuple[npt.NDArray[Any] | None, int]:
+    if arr is None:
+        return None, 0
+    c_arr = np.ascontiguousarray(arr, dtype=dtype)
+    if shape is not None:
+        c_arr = c_arr.reshape(shape)
+    return c_arr, int(c_arr.ctypes.data)
+
+
+def _decode_code_dot_numpy(
+    codes_u8: npt.NDArray[np.uint8],
+    q_rot: npt.NDArray[np.float32],
+    dim: int,
+    bits_per_dim: int,
+) -> npt.NDArray[np.float32]:
+    if bits_per_dim == 1:
+        unpacked = np.unpackbits(codes_u8, axis=1, bitorder="little")[:, :dim]
+        return (np.where(unpacked > 0, 1.0, -1.0).astype(np.float32) @ q_rot).astype(np.float32, copy=False)
+    n = int(codes_u8.shape[0])
+    q_idx = np.empty((n, dim), dtype=np.uint8)
+    q_idx[:, 0::4] = codes_u8 & np.uint8(3)
+    q_idx[:, 1::4] = (codes_u8 >> np.uint8(2)) & np.uint8(3)
+    q_idx[:, 2::4] = (codes_u8 >> np.uint8(4)) & np.uint8(3)
+    q_idx[:, 3::4] = (codes_u8 >> np.uint8(6)) & np.uint8(3)
+    return (LLOYD2_LEVELS[q_idx] @ q_rot).astype(np.float32, copy=False)
+
+
+def hamming_search_topk(
+    bits: npt.NDArray[np.uint8] | npt.NDArray[np.uint16],
+    q_vec: npt.NDArray[np.float32],
+    out_k: int,
+    *,
+    hadamard: bool | int = 1,
+    filter_codes: npt.NDArray[np.uint8] | None = None,
+    filter_mode: int = -1,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+    scratch: npt.NDArray[np.uint16] | None = None,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.uint16]]:
+    """256-d symmetric 1-bit Hamming top-k search (NEON vcntq_u8)."""
+    bits_u8 = np.ascontiguousarray(bits).view(np.uint8)
+    n = int(bits.shape[0])
+    if n == 0 or out_k <= 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.uint16)
+    h_mode = _hadamard_mode(hadamard)
+    q_f32 = np.ascontiguousarray(q_vec[:256], dtype=np.float32)
+    q_for_bits = hadamard_rotate(q_f32, rounds=h_mode) if h_mode > 0 else q_f32
+    q_u8 = np.packbits((q_for_bits > 0.0).astype(np.uint8), bitorder="little")
+
+    if use_native:
+        lib = load_native_lib(cache_dir)
+        if lib is not None:
+            _fc, fc_ptr = _c_ptr(filter_codes if filter_mode != -1 else None, np.uint8)
+            scratch_ptr = (
+                int(scratch.ctypes.data)
+                if scratch is not None
+                and scratch.dtype == np.uint16
+                and scratch.flags.c_contiguous
+                and scratch.size >= n
+                else 0
+            )
+            want = min(out_k, n)
+            out_idx = np.empty(want, dtype=np.int64)
+            out_dist = np.empty(want, dtype=np.uint16)
+            written = int(
+                lib.hamming_topk_u64(
+                    bits_u8.ctypes.data,
+                    fc_ptr,
+                    n,
+                    q_u8.ctypes.data,
+                    int(filter_mode),
+                    int(want),
+                    out_idx.ctypes.data,
+                    out_dist.ctypes.data,
+                    scratch_ptr,
+                )
+            )
+            return out_idx[:written], out_dist[:written]
+
+    bits_u16 = bits_u8.reshape(n, 32).view(np.uint16)
+    q_u16 = q_u8.view(np.uint16)
+    pool = (
+        np.flatnonzero(filter_codes == filter_mode)
+        if filter_codes is not None and filter_mode != -1
+        else np.arange(n, dtype=np.int64)
+    )
+    if len(pool) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.uint16)
+    dists = _popcnt16()[np.bitwise_xor(bits_u16[pool], q_u16)].sum(axis=1, dtype=np.uint16)
+    want = min(out_k, len(pool))
+    ord_idx = np.argsort(dists)[:want]
+    return pool[ord_idx].astype(np.int64, copy=False), dists[ord_idx].astype(np.uint16, copy=False)
+
+
+def rabitq_search_topk(
+    codes: npt.NDArray[np.uint8] | npt.NDArray[np.uint16],
+    q_vec: npt.NDArray[np.float32],
+    cand_k: int,
+    out_k: int,
+    *,
+    dim: int = 256,
+    bits_per_dim: int = 1,
+    factors: npt.NDArray[np.float32] | None = None,
+    proj_mu: npt.NDArray[np.float32] | None = None,
+    int8_vecs: npt.NDArray[np.int8] | None = None,
+    centroid: npt.NDArray[np.float32] | None = None,
+    filter_codes: npt.NDArray[np.uint8] | None = None,
+    filter_mode: int = -1,
+    years: npt.NDArray[np.int16] | None = None,
+    min_year: int = 0,
+    max_year: int = 0,
+    hadamard: bool | int = 2,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+    scratch: npt.NDArray[np.uint16] | None = None,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+    """Multi-dim (128..1024-d) 1-bit or 2-bit RaBitQ NEON FastScan with optional orthogonal centroid + int8 rescore."""
+    if dim not in SUPPORTED_DIMS:
+        raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    if bits_per_dim not in (1, 2):
+        raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+    n = int(codes.shape[0])
+    if n == 0 or cand_k <= 0 or out_k <= 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    h_mode = _hadamard_mode(hadamard)
+    bytes_per_vec = dim // 8 if bits_per_dim == 1 else dim // 4
+    codes_u8 = np.ascontiguousarray(codes).view(np.uint8).reshape(n, bytes_per_vec)
+    q_f32 = np.ascontiguousarray(q_vec[:dim], dtype=np.float32)
+    q_norm = float(np.linalg.norm(q_f32))
+    if q_norm <= 1e-8:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+    q_unit = (q_f32 / q_norm).astype(np.float32, copy=False)
+
+    if use_native:
+        lib = load_native_lib(cache_dir)
+        if lib is not None:
+            _fac, factors_ptr = _c_ptr(factors, np.float32)
+            _pm, proj_ptr = _c_ptr(proj_mu, np.float32)
+            _i8, i8_ptr = _c_ptr(int8_vecs, np.int8)
+            _cen, centroid_ptr = _c_ptr(centroid, np.float32, shape=(dim,))
+            _fc, fc_ptr = _c_ptr(filter_codes if filter_mode != -1 else None, np.uint8)
+            _yr, years_ptr = _c_ptr(years if (min_year > 0 or max_year > 0) else None, np.int16)
+            scratch_ptr = (
+                int(scratch.ctypes.data)
+                if scratch is not None
+                and scratch.dtype == np.uint16
+                and scratch.flags.c_contiguous
+                and scratch.size >= n
+                else 0
+            )
+            want_c = min(cand_k, n)
+            want_out = min(out_k, want_c)
+            out_idx = np.empty(want_out, dtype=np.int64)
+            out_score = np.empty(want_out, dtype=np.float32)
+            written = int(
+                lib.rabitq_search_topk(
+                    codes_u8.ctypes.data,
+                    factors_ptr,
+                    proj_ptr,
+                    i8_ptr,
+                    fc_ptr,
+                    years_ptr,
+                    n,
+                    dim,
+                    int(bits_per_dim),
+                    q_unit.ctypes.data,
+                    centroid_ptr,
+                    int(filter_mode),
+                    int(min_year),
+                    int(max_year),
+                    h_mode,
+                    int(want_c),
+                    int(want_out),
+                    out_idx.ctypes.data,
+                    out_score.ctypes.data,
+                    scratch_ptr,
+                )
+            )
+            return out_idx[:written], out_score[:written]
+
+    # Exact NumPy reference fallback.
+    mask = np.ones(n, dtype=np.bool_)
+    if filter_codes is not None and filter_mode != -1:
+        if filter_mode == -2:
+            mask &= (filter_codes == 0) | (filter_codes == 6)
+        elif filter_mode == -3:
+            mask &= filter_codes < 7
+        else:
+            mask &= filter_codes == filter_mode
+    if years is not None and (min_year > 0 or max_year > 0):
+        mask &= years > 0
+        if min_year > 0:
+            mask &= years >= min_year
+        if max_year > 0:
+            mask &= years <= max_year
+    pool = np.arange(n, dtype=np.int64) if bool(mask.all()) else np.flatnonzero(mask)
+    if len(pool) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    q_for_rot = q_unit
+    base_vec = np.zeros(len(pool), dtype=np.float32)
+    if centroid is not None and proj_mu is not None:
+        c_arr = centroid.reshape(dim).astype(np.float32)
+        mu_nrm = float(np.linalg.norm(c_arr))
+        if mu_nrm > 1e-8:
+            mu_hat = (c_arr / np.float32(mu_nrm)).astype(np.float32)
+            b_q = float(np.dot(q_unit, mu_hat))
+            q_for_rot = (q_unit - np.float32(b_q) * mu_hat).astype(np.float32)
+            base_vec = (proj_mu[pool] * np.float32(b_q)).astype(np.float32)
+
+    q_rot = hadamard_rotate(q_for_rot, rounds=h_mode) if h_mode > 0 else q_for_rot
+    dots = _decode_code_dot_numpy(codes_u8[pool], q_rot, dim, bits_per_dim)
+    if factors is not None:
+        stage1 = (base_vec + factors[pool] * dots).astype(np.float32)
+    else:
+        default_scale = np.float32(
+            1.25331414 / math.sqrt(float(dim)) if bits_per_dim == 1 else 1.0 / (0.88253 * math.sqrt(float(dim)))
+        )
+        stage1 = (base_vec + default_scale * dots).astype(np.float32)
+
+    want_c = min(cand_k, len(pool))
+    top_local = np.argpartition(-stage1, want_c - 1)[:want_c]
+    cand_idx = pool[top_local]
+
+    if int8_vecs is not None:
+        vecs = int8_vecs[cand_idx].astype(np.float32)
+        norms = np.maximum(np.linalg.norm(vecs, axis=1), 1e-8)
+        final_scores = ((vecs @ q_unit) / norms).astype(np.float32, copy=False)
+    else:
+        final_scores = stage1[top_local].astype(np.float32, copy=False)
+
+    want = min(out_k, len(cand_idx))
+    ord_idx = np.argsort(-final_scores)[:want]
+    return cand_idx[ord_idx].astype(np.int64, copy=False), final_scores[ord_idx].astype(np.float32, copy=False)
+
+
+def fused_search_topk(
+    bits: npt.NDArray[np.uint16],
+    int8_vecs: npt.NDArray[np.int8],
+    q_vec: npt.NDArray[np.float32],
+    cand_k: int,
+    out_k: int,
+    *,
+    codes: npt.NDArray[np.uint8] | None = None,
+    filter_mode: int = -1,
+    years: npt.NDArray[np.int16] | None = None,
+    min_year: int = 0,
+    max_year: int = 0,
+    hadamard: bool = True,
+    use_native: bool = True,
+    cache_dir: Path | None = None,
+    scratch: npt.NDArray[np.uint16] | None = None,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+    """Backward-compatible 256-d 1-bit + int8 fused NEON search (fwht_d_v1)."""
+    return rabitq_search_topk(
+        bits,
+        q_vec,
+        cand_k,
+        out_k,
+        dim=256,
+        bits_per_dim=1,
+        factors=None,
+        proj_mu=None,
+        int8_vecs=int8_vecs,
+        centroid=None,
+        filter_codes=codes,
+        filter_mode=filter_mode,
+        years=years,
+        min_year=min_year,
+        max_year=max_year,
+        hadamard=1 if hadamard else 0,
+        use_native=use_native,
+        cache_dir=cache_dir,
+        scratch=scratch,
+    )

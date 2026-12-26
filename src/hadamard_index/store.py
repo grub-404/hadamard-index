@@ -1,0 +1,537 @@
+"""Zero-copy mmap Matryoshka Hadamard 1-bit/2-bit RaBitQ + int8 + external-content SQLite FTS5 store."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+import sqlite3
+import threading
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import numpy.typing as npt
+
+from hadamard_index._native import native_scan_available
+from hadamard_index.fastscan import rabitq_search_topk
+from hadamard_index.quantize import (
+    HADAMARD_ROTATION_TAG,
+    HADAMARD_ROTATION_V2_TAG,
+    LLOYD2_LEVELS,
+    SUPPORTED_DIMS,
+    encode_rabitq_1bit,
+    encode_rabitq_2bit,
+    hadamard_rotate,
+    quantize_int8,
+)
+
+_FTS_TOK_RE = re.compile(r"[A-Za-z0-9]{2,}")
+
+
+class HadamardStore:
+    """Compact multi-dim (128..1024-d) RaBitQ + int8 + FTS5 hybrid vector store with atomic append & <1 ms reload."""
+
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        dim: int = 256,
+        bits_per_dim: int = 1,
+        hadamard: bool = True,
+        rotation_rounds: int = 2,
+        rabitq: bool = True,
+        store_int8: bool = True,
+        centroid: npt.NDArray[np.float32] | None = None,
+    ) -> None:
+        if dim not in SUPPORTED_DIMS:
+            raise ValueError(f"Unsupported dim {dim}; expected one of {SUPPORTED_DIMS}")
+        if bits_per_dim not in (1, 2):
+            raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.meta_path = self.root / "meta.json"
+        self.codes_path = self.root / "codes.bin"
+        self.years_path = self.root / "years.bin"
+        self.factors_path = self.root / "factors.bin"
+        self.proj_mu_path = self.root / "proj_mu.bin"
+        self.centroid_path = self.root / "centroid.bin"
+        self.db_path = self.root / "docs.sqlite"
+        self._lock = threading.Lock()
+
+        self.dim = dim
+        self.bits_per_dim = bits_per_dim
+        self.hadamard = hadamard
+        self.rotation_rounds = (max(1, min(2, int(rotation_rounds)))) if hadamard else 0
+        self.rabitq = rabitq
+        self.store_int8 = store_int8
+        self.centroid: npt.NDArray[np.float32] | None = None
+
+        if self.meta_path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                self.dim = int(meta.get("dim", dim))
+                self.bits_per_dim = int(meta.get("bits_per_dim", 1))
+                rot_tag = str(meta.get("bits_rotation", "none"))
+                if rot_tag == HADAMARD_ROTATION_V2_TAG:
+                    self.hadamard = True
+                    self.rotation_rounds = 2
+                elif rot_tag == HADAMARD_ROTATION_TAG:
+                    self.hadamard = True
+                    self.rotation_rounds = 1
+                else:
+                    self.hadamard = False
+                    self.rotation_rounds = 0
+                self.rabitq = bool(meta.get("rabitq", self.factors_path.is_file()))
+                self.store_int8 = bool(meta.get("store_int8", True))
+
+        self._bytes_per_code = self.dim // 8 if self.bits_per_dim == 1 else self.dim // 4
+        if self.dim == 256 and self.bits_per_dim == 1:
+            self.bits_path = self.root / "bits_256.bin"
+        else:
+            self.bits_path = self.root / f"codes_{self.dim}_{self.bits_per_dim}b.bin"
+        self.int8_path = self.root / f"int8_{self.dim}.bin"
+
+        if centroid is not None:
+            c_arr = np.ascontiguousarray(centroid, dtype=np.float32).reshape(self.dim)
+            self.centroid = c_arr
+            self.centroid_path.write_bytes(c_arr.tobytes())
+        elif self.centroid_path.is_file() and self.centroid_path.stat().st_size == self.dim * 4:
+            self.centroid = np.frombuffer(self.centroid_path.read_bytes(), dtype=np.float32).copy()
+
+        self.n = 0
+        self.bits: npt.NDArray[np.uint8] = np.empty((0, self._bytes_per_code), dtype=np.uint8)
+        self.factors: npt.NDArray[np.float32] | None = np.empty(0, dtype=np.float32) if self.rabitq else None
+        self.proj_mu: npt.NDArray[np.float32] | None = (
+            np.empty(0, dtype=np.float32) if (self.rabitq and self.centroid is not None) else None
+        )
+        self.int8: npt.NDArray[np.int8] | None = np.empty((0, self.dim), dtype=np.int8) if self.store_int8 else None
+        self.codes: npt.NDArray[np.uint8] = np.empty(0, dtype=np.uint8)
+        self.years: npt.NDArray[np.int16] = np.empty(0, dtype=np.int16)
+        self._scratch: npt.NDArray[np.uint16] = np.empty(0, dtype=np.uint16)
+
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS docs (
+                idx INTEGER PRIMARY KEY,
+                doc_id TEXT UNIQUE NOT NULL,
+                code INTEGER NOT NULL DEFAULT 0,
+                year INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+                title, body, content='docs', content_rowid='idx'
+            )
+            """
+        )
+        self.conn.commit()
+        if not self.meta_path.is_file():
+            self._write_meta(0)
+        self.reload_tail()
+
+    def _rotation_tag(self) -> str:
+        if not self.hadamard or self.rotation_rounds <= 0:
+            return "none"
+        return HADAMARD_ROTATION_V2_TAG if self.rotation_rounds >= 2 else HADAMARD_ROTATION_TAG
+
+    def _nominal_bytes_per_vector(self) -> int:
+        total = self._bytes_per_code
+        if self.rabitq:
+            total += 4
+            if self.centroid is not None:
+                total += 4
+        if self.store_int8:
+            total += self.dim
+        return total
+
+    def _write_meta(self, n_docs: int) -> None:
+        payload = {
+            "n_docs": int(n_docs),
+            "dim": int(self.dim),
+            "bits_per_dim": int(self.bits_per_dim),
+            "bits_rotation": self._rotation_tag(),
+            "rabitq": bool(self.rabitq),
+            "store_int8": bool(self.store_int8),
+            "has_centroid": self.centroid is not None,
+            "bytes_per_vector": self._nominal_bytes_per_vector(),
+        }
+        self.meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _close_mmaps(self) -> None:
+        for arr in (self.bits, self.factors, self.proj_mu, self.int8, self.codes, self.years):
+            if arr is None:
+                continue
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                with contextlib.suppress(Exception):
+                    mm.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_mmaps()
+            with contextlib.suppress(Exception):
+                self.conn.close()
+
+    def reload_tail(self) -> int:
+        with self._lock:
+            self._close_mmaps()
+            n_bits = (self.bits_path.stat().st_size // self._bytes_per_code) if self.bits_path.is_file() else 0
+            n = n_bits
+            if self.store_int8:
+                n_i8 = (self.int8_path.stat().st_size // self.dim) if self.int8_path.is_file() else 0
+                n = min(n, n_i8)
+            if self.rabitq:
+                n_fac = (self.factors_path.stat().st_size // 4) if self.factors_path.is_file() else 0
+                n = min(n, n_fac)
+                if self.centroid is not None:
+                    n_pm = (self.proj_mu_path.stat().st_size // 4) if self.proj_mu_path.is_file() else 0
+                    n = min(n, n_pm)
+            self.n = n
+            if n == 0:
+                self.bits = np.empty((0, self._bytes_per_code), dtype=np.uint8)
+                self.factors = np.empty(0, dtype=np.float32) if self.rabitq else None
+                self.proj_mu = np.empty(0, dtype=np.float32) if (self.rabitq and self.centroid is not None) else None
+                self.int8 = np.empty((0, self.dim), dtype=np.int8) if self.store_int8 else None
+                self.codes = np.empty(0, dtype=np.uint8)
+                self.years = np.empty(0, dtype=np.int16)
+                self._scratch = np.empty(0, dtype=np.uint16)
+                return 0
+            self.bits = np.memmap(self.bits_path, dtype=np.uint8, mode="r", shape=(n, self._bytes_per_code))
+            self.factors = np.memmap(self.factors_path, dtype=np.float32, mode="r", shape=(n,)) if self.rabitq else None
+            self.proj_mu = (
+                np.memmap(self.proj_mu_path, dtype=np.float32, mode="r", shape=(n,))
+                if (self.rabitq and self.centroid is not None)
+                else None
+            )
+            self.int8 = (
+                np.memmap(self.int8_path, dtype=np.int8, mode="r", shape=(n, self.dim)) if self.store_int8 else None
+            )
+            self.codes = (
+                np.memmap(self.codes_path, dtype=np.uint8, mode="r", shape=(n,))
+                if self.codes_path.is_file() and self.codes_path.stat().st_size >= n
+                else np.zeros(n, dtype=np.uint8)
+            )
+            self.years = (
+                np.memmap(self.years_path, dtype=np.int16, mode="r", shape=(n,))
+                if self.years_path.is_file() and self.years_path.stat().st_size >= n * 2
+                else np.zeros(n, dtype=np.int16)
+            )
+            if self._scratch.size < n:
+                self._scratch = np.empty(n, dtype=np.uint16)
+            return n
+
+    def add(
+        self,
+        doc_ids: Sequence[str],
+        vectors: npt.NDArray[np.float32],
+        *,
+        titles: Sequence[str] | None = None,
+        bodies: Sequence[str] | None = None,
+        metadata: Sequence[dict[str, Any]] | None = None,
+        codes: Sequence[int] | None = None,
+        years: Sequence[int] | None = None,
+    ) -> int:
+        vecs = np.asarray(vectors, dtype=np.float32).reshape(-1, self.dim)
+        m = len(doc_ids)
+        if m == 0:
+            return 0
+        if vecs.shape[0] != m:
+            raise ValueError(f"doc_ids length {m} != vectors rows {vecs.shape[0]}")
+
+        with self._lock:
+            existing = {
+                str(r[0])
+                for r in self.conn.execute(
+                    f"SELECT doc_id FROM docs WHERE doc_id IN ({','.join('?' for _ in doc_ids)})",
+                    list(doc_ids),
+                ).fetchall()
+            }
+            keep_idx = [i for i, did in enumerate(doc_ids) if did not in existing]
+            if not keep_idx:
+                return 0
+            keep_vecs = vecs[keep_idx]
+            if self.bits_per_dim == 1:
+                enc = encode_rabitq_1bit(
+                    keep_vecs,
+                    centroid=self.centroid,
+                    hadamard=self.rotation_rounds,
+                    cache_dir=self.root,
+                )
+            else:
+                enc = encode_rabitq_2bit(
+                    keep_vecs,
+                    centroid=self.centroid,
+                    hadamard=self.rotation_rounds,
+                    cache_dir=self.root,
+                )
+            new_i8: npt.NDArray[np.int8] | None = None
+            if self.store_int8:
+                new_i8, _ = quantize_int8(keep_vecs, cache_dir=self.root)
+            new_codes = np.asarray([int(codes[i]) if codes else 0 for i in keep_idx], dtype=np.uint8)
+            new_years = np.asarray([int(years[i]) if years else 0 for i in keep_idx], dtype=np.int16)
+
+            orig_bits = self.bits_path.stat().st_size if self.bits_path.is_file() else 0
+            orig_fac = self.factors_path.stat().st_size if self.factors_path.is_file() else 0
+            orig_pm = self.proj_mu_path.stat().st_size if self.proj_mu_path.is_file() else 0
+            orig_i8 = self.int8_path.stat().st_size if self.int8_path.is_file() else 0
+            orig_codes = self.codes_path.stat().st_size if self.codes_path.is_file() else 0
+            orig_years = self.years_path.stat().st_size if self.years_path.is_file() else 0
+            base_idx = self.n
+
+            rows = [
+                (
+                    base_idx + j,
+                    str(doc_ids[i]),
+                    int(new_codes[j]),
+                    int(new_years[j]),
+                    str(titles[i]) if titles else "",
+                    str(bodies[i]) if bodies else "",
+                    json.dumps(metadata[i], ensure_ascii=False) if metadata else "{}",
+                )
+                for j, i in enumerate(keep_idx)
+            ]
+            try:
+                with self.bits_path.open("ab") as fb:
+                    fb.write(enc.codes.tobytes())
+                if self.rabitq:
+                    with self.factors_path.open("ab") as ff:
+                        ff.write(enc.factors.tobytes())
+                    if enc.proj_mu is not None:
+                        with self.proj_mu_path.open("ab") as fp:
+                            fp.write(enc.proj_mu.tobytes())
+                if self.store_int8 and new_i8 is not None:
+                    with self.int8_path.open("ab") as fi:
+                        fi.write(new_i8.tobytes())
+                with self.codes_path.open("ab") as fc:
+                    fc.write(new_codes.tobytes())
+                with self.years_path.open("ab") as fy:
+                    fy.write(new_years.tobytes())
+                self.conn.executemany("INSERT INTO docs VALUES (?,?,?,?,?,?,?)", rows)
+                self.conn.executemany(
+                    "INSERT INTO docs_fts(rowid, title, body) VALUES (?,?,?)",
+                    [(r[0], r[4], r[5]) for r in rows],
+                )
+                self.conn.commit()
+                self._write_meta(base_idx + len(rows))
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self.conn.rollback()
+                for p, sz in (
+                    (self.bits_path, orig_bits),
+                    (self.factors_path, orig_fac),
+                    (self.proj_mu_path, orig_pm),
+                    (self.int8_path, orig_i8),
+                    (self.codes_path, orig_codes),
+                    (self.years_path, orig_years),
+                ):
+                    if p.is_file():
+                        with contextlib.suppress(OSError):
+                            os.truncate(p, sz)
+                raise
+        self.reload_tail()
+        return len(rows)
+
+    def _matches_filters(self, idx: int, filter_code: int, min_year: int, max_year: int) -> bool:
+        if filter_code != -1:
+            c = int(self.codes[idx])
+            if filter_code == -2 and c not in (0, 6):
+                return False
+            if filter_code == -3 and c >= 7:
+                return False
+            if filter_code >= 0 and c != filter_code:
+                return False
+        if min_year > 0 or max_year > 0:
+            y = int(self.years[idx])
+            if y <= 0:
+                return False
+            if min_year > 0 and y < min_year:
+                return False
+            if max_year > 0 and y > max_year:
+                return False
+        return True
+
+    def _score_single_vector(
+        self,
+        idx: int,
+        q_unit: npt.NDArray[np.float32],
+        q_rot: npt.NDArray[np.float32],
+        b_q: float,
+    ) -> float:
+        if self.int8 is not None:
+            v = self.int8[idx].astype(np.float32)
+            return float(np.dot(v, q_unit) / max(float(np.linalg.norm(v)), 1e-8))
+        row = self.bits[idx]
+        if self.bits_per_dim == 1:
+            unpacked = np.unpackbits(row, bitorder="little")[: self.dim]
+            dot = float(np.dot(np.where(unpacked > 0, 1.0, -1.0).astype(np.float32), q_rot))
+        else:
+            q_idx = np.empty(self.dim, dtype=np.uint8)
+            q_idx[0::4] = row & np.uint8(3)
+            q_idx[1::4] = (row >> np.uint8(2)) & np.uint8(3)
+            q_idx[2::4] = (row >> np.uint8(4)) & np.uint8(3)
+            q_idx[3::4] = (row >> np.uint8(6)) & np.uint8(3)
+            dot = float(np.dot(LLOYD2_LEVELS[q_idx], q_rot))
+        base = float(self.proj_mu[idx]) * b_q if self.proj_mu is not None else 0.0
+        if self.factors is not None:
+            return base + float(self.factors[idx]) * dot
+        default_scale = (
+            1.25331414 / math.sqrt(float(self.dim))
+            if self.bits_per_dim == 1
+            else 1.0 / (0.88253 * math.sqrt(float(self.dim)))
+        )
+        return base + default_scale * dot
+
+    def search(
+        self,
+        q_vec: npt.NDArray[np.float32],
+        *,
+        top_k: int = 10,
+        query_text: str = "",
+        fts_weight: float = 0.03,
+        fusion: Literal["convex", "rrf"] = "convex",
+        rrf_k: int = 60,
+        rrf_fts_weight: float = 1.0,
+        filter_code: int = -1,
+        min_year: int = 0,
+        max_year: int = 0,
+        cand_k: int = 256,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if self.n == 0 or top_k <= 0:
+                return []
+            idxs, coss = rabitq_search_topk(
+                self.bits,
+                q_vec,
+                max(cand_k, top_k * 8),
+                max(top_k * 2, 32),
+                dim=self.dim,
+                bits_per_dim=self.bits_per_dim,
+                factors=self.factors,
+                proj_mu=self.proj_mu,
+                int8_vecs=self.int8,
+                centroid=self.centroid,
+                filter_codes=self.codes if filter_code != -1 else None,
+                filter_mode=filter_code,
+                years=self.years if (min_year > 0 or max_year > 0) else None,
+                min_year=min_year,
+                max_year=max_year,
+                hadamard=self.rotation_rounds,
+                cache_dir=self.root,
+                scratch=self._scratch,
+            )
+            scores: dict[int, float] = {int(i): float(c) for i, c in zip(idxs, coss, strict=True)}
+            vec_rank: dict[int, int] = {int(i): rank + 1 for rank, i in enumerate(idxs)}
+            fts_rank: dict[int, int] = {}
+            fts_boost: dict[int, float] = {}
+
+            if query_text.strip() and (fusion == "rrf" or fts_weight > 0.0):
+                toks = list(dict.fromkeys(_FTS_TOK_RE.findall(query_text.lower())))[:8]
+                if toks:
+                    fts_q = " OR ".join(f'"{t}"' for t in toks)
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        frows = self.conn.execute(
+                            "SELECT rowid, bm25(docs_fts) FROM docs_fts WHERE docs_fts MATCH ? "
+                            "ORDER BY bm25(docs_fts) LIMIT 64",
+                            (fts_q,),
+                        ).fetchall()
+                        q_unit = np.asarray(q_vec[: self.dim], dtype=np.float32)
+                        q_unit = (q_unit / np.float32(max(float(np.linalg.norm(q_unit)), 1e-8))).astype(np.float32)
+                        q_for_rot = q_unit
+                        b_q = 0.0
+                        if self.centroid is not None and self.proj_mu is not None:
+                            mu_nrm = float(np.linalg.norm(self.centroid))
+                            if mu_nrm > 1e-8:
+                                mu_hat = (self.centroid / np.float32(mu_nrm)).astype(np.float32)
+                                b_q = float(np.dot(q_unit, mu_hat))
+                                q_for_rot = (q_unit - np.float32(b_q) * mu_hat).astype(np.float32)
+                        q_rot = (
+                            hadamard_rotate(q_for_rot, rounds=self.rotation_rounds)
+                            if self.rotation_rounds > 0
+                            else q_for_rot
+                        )
+                        filtered_rank = 0
+                        for rid, _bm25 in frows:
+                            ri = int(rid)
+                            if not (0 <= ri < self.n):
+                                continue
+                            if not self._matches_filters(ri, filter_code, min_year, max_year):
+                                continue
+                            filtered_rank += 1
+                            fts_rank[ri] = filtered_rank
+                            fts_boost[ri] = fts_weight / (1.0 + (filtered_rank - 1) * 0.5)
+                            if ri not in scores:
+                                scores[ri] = self._score_single_vector(ri, q_unit, q_rot, b_q)
+                            if filtered_rank >= 24:
+                                break
+            if not scores:
+                return []
+            ph = ",".join("?" for _ in scores)
+            rows = self.conn.execute(
+                f"SELECT idx, doc_id, code, year, title, body, meta_json FROM docs WHERE idx IN ({ph})",
+                list(scores),
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        k_rrf = max(int(rrf_k), 1)
+        for idx, did, code, year, title, body, meta_json in rows:
+            i = int(idx)
+            vec_cos = scores[i]
+            if fusion == "rrf":
+                s_vec = 1.0 / (k_rrf + vec_rank[i]) if i in vec_rank else 0.0
+                s_fts = rrf_fts_weight / (k_rrf + fts_rank[i]) if i in fts_rank else 0.0
+                final_score = s_vec + s_fts
+            else:
+                final_score = vec_cos + fts_boost.get(i, 0.0)
+            out.append(
+                {
+                    "doc_id": str(did),
+                    "code": int(code),
+                    "year": int(year),
+                    "title": str(title),
+                    "body": str(body),
+                    "metadata": json.loads(str(meta_json)),
+                    "vec_cos": round(vec_cos, 4),
+                    "score": round(final_score, 6 if fusion == "rrf" else 4),
+                }
+            )
+        out.sort(key=lambda r: float(r["score"]), reverse=True)
+        return out[:top_k]
+
+    def stats(self) -> dict[str, Any]:
+        paths = (
+            self.bits_path,
+            self.factors_path,
+            self.proj_mu_path,
+            self.int8_path,
+            self.codes_path,
+            self.years_path,
+        )
+        vec_bytes = sum(p.stat().st_size for p in paths if p.is_file())
+        db_bytes = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        return {
+            "n_vectors": self.n,
+            "dim": self.dim,
+            "bits_per_dim": self.bits_per_dim,
+            "hadamard": self.hadamard,
+            "bits_rotation": self._rotation_tag(),
+            "rabitq": self.rabitq,
+            "store_int8": self.store_int8,
+            "has_centroid": self.centroid is not None,
+            "native_neon": native_scan_available(self.root),
+            "vector_bytes": vec_bytes,
+            "sqlite_bytes": db_bytes,
+            "bytes_per_vector": round(vec_bytes / self.n, 1) if self.n else 0.0,
+        }
