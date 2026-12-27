@@ -31,6 +31,7 @@
 ### 5. Public Repository & CI Supply-Chain Controls
 - **SHA-pinned least-privilege CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) pins every third-party GitHub Action to an immutable 40-character commit SHA, sets `permissions: contents: read`, `persist-credentials: false`, and `timeout-minutes: 15`, and runs ASan + UBSan on both `macos-latest` (ARM64 NEON) and `ubuntu-latest` (x86_64 scalar).
 - **Automated SAST & dependency monitoring:** [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) runs GitHub CodeQL (`security-extended`) for both C/C++ and Python, and [`.github/dependabot.yml`](.github/dependabot.yml) monitors GitHub Actions and Python dependencies weekly.
+- **Verifiable releases & OIDC Trusted Publishing:** [`.github/workflows/release.yml`](.github/workflows/release.yml) verifies tag/package version parity, smoke-tests the built wheel, generates `SHA256SUMS.txt` and SLSA build provenance attestations (`actions/attest-build-provenance`), attaches artifacts to immutable `v*` GitHub Releases, and supports tokenless PyPI Trusted Publishing with PEP 740 attestations.
 - **Minimal attack surface:** The C99 library has **zero external dependencies** (pure C99 + `libc`/`libm`); the Python package depends only on `numpy` at runtime, with zero `eval`/`pickle`/network calls anywhere.
 
 ---
