@@ -83,12 +83,19 @@ def test_native_loader_rejects_symlink_and_world_writable_cache(tmp_path: Path) 
     assert (os.lstat(priv_dir).st_mode & 0o077) == 0
     assert (stat.S_IMODE(os.lstat(hashes[0]).st_mode) & 0o077) == 0
 
-    # Tamper with compiled binary and clear in-memory cache -> loader must detect mismatch and recompile safely.
-    libs[0].write_bytes(b"TAMPERED_BINARY")
-    _LIB_CACHE.pop(priv_dir.resolve(), None)
-    reloaded = load_native_lib(priv_dir)
+    # Simulate a tampered cached binary in a fresh private directory (without O_TRUNC on a live dlopen inode)
+    # -> loader must detect the SHA-256 mismatch and safely recompile a fresh binary.
+    tampered_dir = tmp_path / "tampered_cache"
+    tampered_dir.mkdir(mode=0o700)
+    tampered_lib = tampered_dir / libs[0].name
+    tampered_hash = tampered_dir / hashes[0].name
+    tampered_lib.write_bytes(b"TAMPERED_BINARY")
+    tampered_hash.write_text(hashes[0].read_text(encoding="utf-8"), encoding="utf-8")
+    os.chmod(tampered_lib, 0o700)
+    os.chmod(tampered_hash, 0o600)
+    reloaded = load_native_lib(tampered_dir)
     assert reloaded is not None
-    assert libs[0].read_bytes() != b"TAMPERED_BINARY"
+    assert tampered_lib.read_bytes() != b"TAMPERED_BINARY"
 
 
 @pytest.mark.parametrize(
