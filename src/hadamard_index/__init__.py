@@ -1,5 +1,3 @@
-"""hadamard-index: Matryoshka ARM64 NEON Hadamard 1-bit/2-bit/4-bit RaBitQ + IVF + int8 + SQLite FTS5 store."""
-
 from hadamard_index.fastscan import (
     DEFAULT_ROTATION_SEED,
     HADAMARD_ROTATION_TAG,

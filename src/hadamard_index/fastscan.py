@@ -1,5 +1,3 @@
-"""ARM64 NEON / C99 Matryoshka (128..1024-d) 1-bit/2-bit RaBitQ + int8 top-k search."""
-
 from __future__ import annotations
 
 import math
@@ -141,7 +139,7 @@ def hamming_search_topk(
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.uint16]]:
-    """256-d symmetric 1-bit Hamming top-k search (NEON vcntq_u8)."""
+
     bits_u8 = np.ascontiguousarray(bits).view(np.uint8)
     n = int(bits.shape[0])
     if n == 0 or out_k <= 0:
@@ -232,7 +230,7 @@ def rabitq_search_topk(
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
-    """Multi-dim (128..1024-d) 1-bit or 2-bit RaBitQ NEON FastScan with optional orthogonal centroid + int8 rescore."""
+
     if dim not in SUPPORTED_DIMS:
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2):
@@ -317,7 +315,6 @@ def rabitq_search_topk(
                 )
             return out_idx[:written], out_score[:written]
 
-    # Exact NumPy reference fallback.
     mask = np.ones(n, dtype=np.bool_)
     if filter_codes is not None and filter_mode != -1:
         if filter_mode == -2:
@@ -401,7 +398,7 @@ def rabitq_search_packed_topk(
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
-    """Zero-transpose pre-packed FastScan search supporting 1-bit, 2-bit, 4-bit split, and rank-r subspace RaBitQ."""
+
     if dim not in SUPPORTED_DIMS:
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2, 4):
@@ -513,7 +510,6 @@ def rabitq_search_packed_topk(
                 )
             return out_idx[:written], out_score[:written]
 
-    # Exact NumPy reference fallback: unpack block-transposed codes back to (N, bpv).
     mask = np.ones(n, dtype=np.bool_)
     if filter_codes is not None and filter_mode != -1:
         if filter_mode == -2:
@@ -612,7 +608,7 @@ def fused_search_topk(
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
-    """Backward-compatible 256-d 1-bit + int8 fused NEON search (fwht_d_v1)."""
+
     return rabitq_search_topk(
         bits,
         q_vec,

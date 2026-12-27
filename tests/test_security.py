@@ -1,5 +1,3 @@
-"""Adversarial security & memory-safety regression tests for hadamard-index."""
-
 from __future__ import annotations
 
 import json
@@ -30,11 +28,11 @@ def _unit_random(rng: np.random.Generator, n: int, dim: int) -> np.ndarray:
 
 
 def test_store_never_loads_planted_dylib_from_index_dir(tmp_path: Path) -> None:
-    """Opening an untrusted HadamardStore directory must NEVER execute a planted shared library."""
+
     idx_dir = tmp_path / "untrusted_index"
     idx_dir.mkdir(mode=0o700)
     ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform.startswith("win") else ".so")
-    # Plant fake shared libraries with matching prefix inside the untrusted data directory.
+
     planted = idx_dir / f"libhadamard_fastscan-0000000000000000{ext}"
     planted.write_bytes(b"NOT_A_VALID_BINARY_PAYLOAD")
 
@@ -45,7 +43,7 @@ def test_store_never_loads_planted_dylib_from_index_dir(tmp_path: Path) -> None:
         assert store.add([f"d:{i}" for i in range(20)], vecs) == 20
         hits = store.search(vecs[5], top_k=3)
         assert hits[0]["doc_id"] == "d:5"
-        # Ensure no compiled library was placed into or cached under the untrusted data directory.
+
         assert idx_dir.resolve() not in _LIB_CACHE
         assert list(idx_dir.glob(f"libhadamard_fastscan-*{ext}")) == [planted]
     finally:
@@ -54,14 +52,13 @@ def test_store_never_loads_planted_dylib_from_index_dir(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")
 def test_native_loader_rejects_symlink_and_world_writable_cache(tmp_path: Path) -> None:
-    # 1. Symlink cache dir must be refused.
+
     real_dir = tmp_path / "real_cache"
     real_dir.mkdir(mode=0o700)
     sym_dir = tmp_path / "sym_cache"
     sym_dir.symlink_to(real_dir)
     assert load_native_lib(sym_dir) is None
 
-    # 2. Group/world-writable cache dir must be refused.
     writable_dir = tmp_path / "world_writable_cache"
     writable_dir.mkdir()
     os.chmod(writable_dir, 0o777)
@@ -71,7 +68,6 @@ def test_native_loader_rejects_symlink_and_world_writable_cache(tmp_path: Path) 
     finally:
         os.chmod(writable_dir, 0o700)
 
-    # 3. Private 0700 cache dir compiles, pins SHA-256 sidecar, and detects tampered binary.
     priv_dir = tmp_path / "priv_cache"
     lib = load_native_lib(priv_dir)
     assert lib is not None
@@ -83,8 +79,6 @@ def test_native_loader_rejects_symlink_and_world_writable_cache(tmp_path: Path) 
     assert (os.lstat(priv_dir).st_mode & 0o077) == 0
     assert (stat.S_IMODE(os.lstat(hashes[0]).st_mode) & 0o077) == 0
 
-    # Simulate a tampered cached binary in a fresh private directory (without O_TRUNC on a live dlopen inode)
-    # -> loader must detect the SHA-256 mismatch and safely recompile a fresh binary.
     tampered_dir = tmp_path / "tampered_cache"
     tampered_dir.mkdir(mode=0o700)
     tampered_lib = tampered_dir / libs[0].name
@@ -126,7 +120,6 @@ def test_store_rejects_symlinks_inside_index_dir(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="symlink"):
         HadamardStore(idx_dir)
 
-    # SQLite WAL sidecar symlink must also be refused.
     wal_dir = tmp_path / "sym_wal"
     wal_dir.mkdir()
     (wal_dir / "docs.sqlite-wal").symlink_to(target)
@@ -136,30 +129,27 @@ def test_store_rejects_symlinks_inside_index_dir(tmp_path: Path) -> None:
 
 def test_store_sqlite_hardening_large_batch_dupes_and_fts_injection(tmp_path: Path) -> None:
     rng = np.random.default_rng(99)
-    # > 1,000 docs in a single add() call (exceeds legacy SQLITE_MAX_VARIABLE_NUMBER=999).
+
     n = 1_250
     vecs = _unit_random(rng, n, 256)
     ids = [f"doc:{i}" for i in range(n)]
-    # Inject duplicate doc_ids inside the same batch.
+
     ids[10] = ids[0]
     titles = [f"Entry {i}" for i in range(n)]
 
     store = HadamardStore(tmp_path / "hardened_store", dim=256)
     try:
-        # Verify PRAGMA trusted_schema = OFF and PRAGMA cell_size_check = ON.
         ts = store.conn.execute("PRAGMA trusted_schema").fetchone()
         assert ts is not None and int(ts[0]) == 0
         cs = store.conn.execute("PRAGMA cell_size_check").fetchone()
         assert cs is not None and int(cs[0]) == 1
 
-        # Reject object-dtype arrays cleanly.
         with pytest.raises(TypeError, match="object"):
             store.add(["obj:0"], np.array([None] * 256, dtype=object))
 
         added = store.add(ids, vecs, titles=titles)
-        assert added == n - 1  # In-batch duplicate deduplicated cleanly.
+        assert added == n - 1
 
-        # Adversarial FTS5 / SQL injection and oversized 100 KB DoS payloads must never crash or alter DB state.
         for payload in (
             "' OR 1=1 --",
             '"; DROP TABLE docs; --',
@@ -172,11 +162,9 @@ def test_store_sqlite_hardening_large_batch_dupes_and_fts_injection(tmp_path: Pa
             hits = store.search(vecs[0], top_k=5, query_text=payload, fusion="rrf")
             assert len(hits) == 5
 
-        # Verify docs table is intact.
         cnt = store.conn.execute("SELECT COUNT(*) FROM docs").fetchone()
         assert cnt is not None and int(cnt[0]) == n - 1
 
-        # Corrupt a row's meta_json directly in SQLite -> search must recover gracefully.
         store.conn.execute("UPDATE docs SET meta_json = '{not valid json' WHERE idx = 0")
         store.conn.commit()
         hits = store.search(vecs[0], top_k=3)
@@ -222,7 +210,6 @@ def test_ffi_bounds_and_poisoned_metadata_safety(tmp_path: Path) -> None:
     packed = fastscan_pack_blocks(enc.codes, cache_dir=tmp_path)
     q = vecs[10]
 
-    # Undersized FFI arrays must raise ValueError instead of C heap over-read.
     with pytest.raises(ValueError, match="factors"):
         rabitq_search_topk(enc.codes, q, 16, 5, dim=dim, bits_per_dim=1, factors=enc.factors[:5], cache_dir=tmp_path)
     with pytest.raises(ValueError, match="int8_vecs"):
@@ -241,7 +228,6 @@ def test_ffi_bounds_and_poisoned_metadata_safety(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="q_vec"):
         rabitq_search_topk(enc.codes, q[:10], 16, 5, dim=dim, bits_per_dim=1, cache_dir=tmp_path)
 
-    # Poisoned NaN/Inf factors must never crash or emit NaN scores.
     poisoned_factors = enc.factors.copy()
     poisoned_factors[0] = np.nan
     poisoned_factors[1] = np.inf
@@ -259,7 +245,6 @@ def test_ffi_bounds_and_poisoned_metadata_safety(tmp_path: Path) -> None:
     assert len(idx_p) > 0
     assert bool(np.all(np.isfinite(sc_p)))
 
-    # Out-of-range filter modes must return empty results without uint8 truncation wraparound.
     fc = np.zeros(n, dtype=np.uint8)
     i_h, _ = hamming_search_topk(enc.codes, q, 5, filter_codes=fc, filter_mode=256, cache_dir=tmp_path)
     assert len(i_h) == 0
@@ -268,7 +253,6 @@ def test_ffi_bounds_and_poisoned_metadata_safety(tmp_path: Path) -> None:
     i_r2, _ = rabitq_search_topk(enc.codes, q, 16, 5, dim=dim, filter_codes=fc, filter_mode=-99, cache_dir=tmp_path)
     assert len(i_r2) == 0
 
-    # IVFRaBitQIndex must reject non-finite inputs and handle non-finite queries safely.
     bad_corpus = vecs.copy()
     bad_corpus[0, 0] = np.nan
     with pytest.raises(ValueError, match="finite"):

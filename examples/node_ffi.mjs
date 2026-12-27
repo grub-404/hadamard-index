@@ -1,16 +1,3 @@
-/**
- * Node.js / Electron FFI example for libhadamard_index.dylib (or .so).
- *
- * Build the C99 ARM64 NEON shared library first:
- *   make lib
- *
- * Install koffi (zero-native-compile FFI for Node 18+ & Electron):
- *   npm install koffi
- *
- * Run:
- *   node examples/node_ffi.mjs
- */
-
 import koffi from "koffi";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +20,6 @@ const rabitqSearchTopk = lib.func(
     "int64_t *, float *, uint16_t *)"
 );
 
-// Deterministic xorshift32 unit vectors.
 let seed = 0x12345678;
 function randf() {
   seed ^= seed << 13;
@@ -56,12 +42,10 @@ for (let i = 0; i < N; i++) {
   for (let j = 0; j < DIM; j++) vecs[i * DIM + j] *= inv;
 }
 
-// 1) Pure 2-bit Lloyd-Max RaBitQ (68 B/vec, 2-round Hadamard, zero int8 storage)
 const codes2b = new Uint8Array(N * (DIM / 4));
 const factors2b = new Float32Array(N);
 rabitqEncode2Bit(vecs, N, DIM, null, 2, codes2b, factors2b, null);
 
-// 2) 1-bit RaBitQ + int8 rescore (292 B/vec, 2-round Hadamard)
 const codes1b = new Uint8Array(N * (DIM / 8));
 const factors1b = new Float32Array(N);
 const int8Vecs = new Int8Array(N * DIM);
