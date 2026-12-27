@@ -7,7 +7,7 @@ else
   ARCH_FLAG := -march=native
 endif
 
-CFLAGS ?= -O3 -std=c99 -Wall -Wextra -Werror -shared -fPIC $(ARCH_FLAG)
+CFLAGS ?= -O3 -std=c99 -Wall -Wextra -Werror -fstack-protector-strong -shared -fPIC $(ARCH_FLAG)
 
 .PHONY: lib clean
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import platform
 import time
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import numpy as np
 import pytest
 
 from hadamard_index import (
+    DEFAULT_ROTATION_SEED,
     HADAMARD_ROTATION_V2_TAG,
     SUPPORTED_DIMS,
     HadamardStore,
@@ -300,7 +302,8 @@ def test_100k_vector_neon_scan_speed(tmp_path: Path) -> None:
     ms = (time.perf_counter() - t0) * 100.0
     assert int(idxs[0]) == 1234
     assert float(coss[0]) > 0.99
-    assert ms < 5.0
+    limit_ms = 5.0 if platform.machine().lower() in ("arm64", "aarch64") else 25.0
+    assert ms < limit_ms
     print(f"100k NEON Hadamard scan: {ms:.2f} ms/query")
 
 
@@ -659,3 +662,111 @@ def test_ivf_rabitq_index_modes(bits_per_dim: int, store_int8: bool, min_recall:
         pred, _ = ivf.search(q, out_k=10, nprobe=6, cand_k=128, cache_dir=native_cache)
         recalls.append(len(gt10 & set(pred.tolist())) / 10.0)
     assert float(np.mean(recalls)) >= min_recall
+
+
+def test_custom_rotation_seed_c_python_parity_and_legacy_store(tmp_path: Path, native_cache: Path) -> None:
+    rng = np.random.default_rng(2027)
+    custom_seed = 0xCAFEBABE12345678
+    vecs = _unit_random(rng, 64, 256)
+    q = vecs[17]
+
+    # 1. seed=None, seed=0, and seed=DEFAULT_ROTATION_SEED must be bit-identical.
+    r_none = hadamard_rotate(vecs[0], rounds=2, seed=None)
+    r_zero = hadamard_rotate(vecs[0], rounds=2, seed=0)
+    r_def = hadamard_rotate(vecs[0], rounds=2, seed=DEFAULT_ROTATION_SEED)
+    assert np.array_equal(r_none, r_zero)
+    assert np.array_equal(r_none, r_def)
+
+    # 2. Custom seed produces a distinct orthogonal rotation with exact C vs Python parity.
+    r_cust_py = hadamard_rotate(vecs[0], rounds=2, seed=custom_seed)
+    assert not np.allclose(r_cust_py, r_def)
+    lib = load_native_lib(native_cache)
+    assert lib is not None
+    out_c = np.empty(256, dtype=np.float32)
+    v0 = np.ascontiguousarray(vecs[0], dtype=np.float32)
+    assert int(lib.hadamard_rotate_seeded_f32(v0.ctypes.data, out_c.ctypes.data, 256, 2, custom_seed)) == 0
+    assert float(np.max(np.abs(out_c - r_cust_py))) < 1e-5
+    # Thread-local seed must remain untouched after explicit seeded rotation.
+    assert int(lib.hadamard_get_thread_seed()) == DEFAULT_ROTATION_SEED
+
+    # 3. Invalid seeds must raise ValueError.
+    with pytest.raises(ValueError):
+        hadamard_rotate(vecs[0], seed=-1)
+    with pytest.raises(ValueError):
+        hadamard_rotate(vecs[0], seed=1 << 64)
+
+    # 4. End-to-end RaBitQ 1-bit/2-bit/4-bit-split, fused, and IVF parity with custom seed.
+    enc_c = encode_rabitq_1bit(vecs, hadamard=2, seed=custom_seed, use_native=True, cache_dir=native_cache)
+    enc_py = encode_rabitq_1bit(vecs, hadamard=2, seed=custom_seed, use_native=False)
+    assert np.array_equal(enc_c.codes, enc_py.codes)
+    idx_c, sc_c = rabitq_search_topk(
+        enc_c.codes,
+        q,
+        32,
+        5,
+        dim=256,
+        bits_per_dim=1,
+        factors=enc_c.factors,
+        hadamard=2,
+        seed=custom_seed,
+        cache_dir=native_cache,
+    )
+    idx_py, sc_py = rabitq_search_topk(
+        enc_c.codes,
+        q,
+        32,
+        5,
+        dim=256,
+        bits_per_dim=1,
+        factors=enc_c.factors,
+        hadamard=2,
+        seed=custom_seed,
+        use_native=False,
+    )
+    assert int(idx_c[0]) == 17 and int(idx_py[0]) == 17
+    assert abs(float(sc_c[0]) - float(sc_py[0])) < 1e-3
+
+    # Legacy 1-round pack_bits_256 + fused_search_topk with custom seed.
+    bits_legacy = pack_bits_256(vecs, hadamard=True, seed=custom_seed)
+    i8, _ = quantize_int8_256(vecs)
+    idx_f, sc_f = fused_search_topk(bits_legacy, i8, q, 32, 5, hadamard=True, seed=custom_seed, cache_dir=native_cache)
+    assert int(idx_f[0]) == 17 and float(sc_f[0]) > 0.99
+
+    # IVFRaBitQIndex with custom rotation_seed.
+    ivf = IVFRaBitQIndex.build(
+        vecs, n_lists=4, bits_per_dim=4, store_int8=False, rotation_seed=custom_seed, cache_dir=native_cache
+    )
+    idx_ivf, sc_ivf = ivf.search(q, out_k=5, nprobe=4, cand_k=32, cache_dir=native_cache)
+    assert int(idx_ivf[0]) == 17 and float(sc_ivf[0]) > 0.97
+
+    # 5. HadamardStore persists rotation_seed and can also open legacy meta.json (without rotation_seed) via seed=.
+    store_dir = tmp_path / "seeded_store"
+    s1 = HadamardStore(store_dir, dim=256, bits_per_dim=1, store_int8=False, seed=custom_seed)
+    try:
+        assert s1.add([f"k:{i}" for i in range(64)], vecs) == 64
+        assert s1.stats()["rotation_seed"] == custom_seed
+        assert s1.search(q, top_k=3)[0]["doc_id"] == "k:17"
+    finally:
+        s1.close()
+
+    # Reopen without passing seed -> loads persisted rotation_seed from meta.json.
+    s2 = HadamardStore(store_dir)
+    try:
+        assert s2.rotation_seed == custom_seed
+        assert s2.search(q, top_k=3)[0]["doc_id"] == "k:17"
+    finally:
+        s2.close()
+
+    # Simulate a legacy meta.json that lacks "rotation_seed" -> caller passes seed= explicitly.
+    meta_file = store_dir / "meta.json"
+    import json
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    del meta["rotation_seed"]
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    s3 = HadamardStore(store_dir, seed=custom_seed)
+    try:
+        assert s3.rotation_seed == custom_seed
+        assert s3.search(q, top_k=3)[0]["doc_id"] == "k:17"
+    finally:
+        s3.close()

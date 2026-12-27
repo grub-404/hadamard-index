@@ -18,11 +18,23 @@ extern "C" {
  *                    dim=768 uses 2-round block-FWHT256 + Householder H_3).
  */
 
+/* Default SplitMix64 seed ("HADAMARD") used when seed == 0. */
+#define HI_DEFAULT_ROTATION_SEED 0x484144414D415244ULL
+
+/* Set/get the calling thread's SplitMix64 rotation seed used by all C API functions
+ * that do not take an explicit seed parameter. Passing seed == 0 resets to
+ * HI_DEFAULT_ROTATION_SEED. Returns the previous thread-local seed. */
+uint64_t hadamard_set_thread_seed(uint64_t seed);
+uint64_t hadamard_get_thread_seed(void);
+
 /* Legacy 1-round orthogonal Hadamard rotation (equivalent to mode=1). */
 int hadamard_rotate_f32(const float *in, float *out, size_t dim);
 
 /* Mode-selectable exact orthogonal Hadamard rotation (mode=0, 1, or 2). */
 int hadamard_rotate_ex_f32(const float *in, float *out, size_t dim, int mode);
+
+/* Mode-selectable Hadamard rotation with an explicit SplitMix64 seed (0 -> default). */
+int hadamard_rotate_seeded_f32(const float *in, float *out, size_t dim, int mode, uint64_t seed);
 
 /* Pre-transpose row-major codes[n, bytes_per_vec] into 16-vector SIMD FastScan blocks:
  *   out_packed[blk * bytes_per_vec * 16 + b * 16 + lane] = codes[(blk*16+lane) * bytes_per_vec + b]

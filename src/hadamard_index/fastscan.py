@@ -9,7 +9,13 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from hadamard_index._native import load_native_lib, native_scan_available
+from hadamard_index._native import (
+    DEFAULT_ROTATION_SEED,
+    load_native_lib,
+    native_scan_available,
+    resolve_rotation_seed,
+    scoped_native_seed,
+)
 from hadamard_index.quantize import (
     HADAMARD_ROTATION_TAG,
     HADAMARD_ROTATION_V2_TAG,
@@ -39,6 +45,7 @@ from hadamard_index.quantize import (
 )
 
 __all__ = [
+    "DEFAULT_ROTATION_SEED",
     "HADAMARD_ROTATION_TAG",
     "HADAMARD_ROTATION_V2_TAG",
     "LLOYD2_LEVELS",
@@ -86,12 +93,18 @@ def _c_ptr(
     dtype: Any,
     *,
     shape: tuple[int, ...] | None = None,
+    min_size: int | None = None,
+    name: str = "array",
 ) -> tuple[npt.NDArray[Any] | None, int]:
     if arr is None:
         return None, 0
     c_arr = np.ascontiguousarray(arr, dtype=dtype)
     if shape is not None:
+        if c_arr.size != int(math.prod(shape)):
+            raise ValueError(f"{name} size {c_arr.size} != required shape {shape}")
         c_arr = c_arr.reshape(shape)
+    if min_size is not None and c_arr.size < min_size:
+        raise ValueError(f"{name} has {c_arr.size} elements, need at least {min_size}")
     return c_arr, int(c_arr.ctypes.data)
 
 
@@ -119,6 +132,7 @@ def hamming_search_topk(
     out_k: int,
     *,
     hadamard: bool | int = 1,
+    seed: int | None = None,
     filter_codes: npt.NDArray[np.uint8] | None = None,
     filter_mode: int = -1,
     use_native: bool = True,
@@ -130,15 +144,28 @@ def hamming_search_topk(
     n = int(bits.shape[0])
     if n == 0 or out_k <= 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.uint16)
+    if bits_u8.size < n * 32:
+        raise ValueError(f"bits buffer too small: {bits_u8.size} bytes < {n * 32}")
+    q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
+    if q_arr.size < 256:
+        raise ValueError(f"q_vec length {q_arr.size} < 256")
+    q_f32 = np.ascontiguousarray(q_arr[:256], dtype=np.float32)
+    if not bool(np.all(np.isfinite(q_f32))):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.uint16)
+    resolved_seed = resolve_rotation_seed(seed)
     h_mode = _hadamard_mode(hadamard)
-    q_f32 = np.ascontiguousarray(q_vec[:256], dtype=np.float32)
-    q_for_bits = hadamard_rotate(q_f32, rounds=h_mode) if h_mode > 0 else q_f32
+    q_for_bits = hadamard_rotate(q_f32, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else q_f32
     q_u8 = np.packbits((q_for_bits > 0.0).astype(np.uint8), bitorder="little")
 
     if use_native:
         lib = load_native_lib(cache_dir)
         if lib is not None:
-            _fc, fc_ptr = _c_ptr(filter_codes if filter_mode != -1 else None, np.uint8)
+            _fc, fc_ptr = _c_ptr(
+                filter_codes if filter_mode != -1 else None,
+                np.uint8,
+                min_size=n,
+                name="filter_codes",
+            )
             scratch_ptr = (
                 int(scratch.ctypes.data)
                 if scratch is not None
@@ -198,6 +225,7 @@ def rabitq_search_topk(
     min_year: int = 0,
     max_year: int = 0,
     hadamard: bool | int = 2,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
@@ -207,28 +235,47 @@ def rabitq_search_topk(
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2):
         raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+    resolved_seed = resolve_rotation_seed(seed)
     n = int(codes.shape[0])
     if n == 0 or cand_k <= 0 or out_k <= 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
 
     h_mode = _hadamard_mode(hadamard)
     bytes_per_vec = dim // 8 if bits_per_dim == 1 else dim // 4
-    codes_u8 = np.ascontiguousarray(codes).view(np.uint8).reshape(n, bytes_per_vec)
-    q_f32 = np.ascontiguousarray(q_vec[:dim], dtype=np.float32)
+    codes_raw = np.ascontiguousarray(codes).view(np.uint8)
+    if codes_raw.size != n * bytes_per_vec:
+        raise ValueError(f"codes byte size {codes_raw.size} != n * bytes_per_vec ({n * bytes_per_vec})")
+    codes_u8 = codes_raw.reshape(n, bytes_per_vec)
+    q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
+    if q_arr.size < dim:
+        raise ValueError(f"q_vec length {q_arr.size} < dim {dim}")
+    q_f32 = np.ascontiguousarray(q_arr[:dim], dtype=np.float32)
+    if not bool(np.all(np.isfinite(q_f32))):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
     q_norm = float(np.linalg.norm(q_f32))
-    if q_norm <= 1e-8:
+    if not math.isfinite(q_norm) or q_norm <= 1e-8:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
     q_unit = (q_f32 / q_norm).astype(np.float32, copy=False)
 
     if use_native:
         lib = load_native_lib(cache_dir)
         if lib is not None:
-            _fac, factors_ptr = _c_ptr(factors, np.float32)
-            _pm, proj_ptr = _c_ptr(proj_mu, np.float32)
-            _i8, i8_ptr = _c_ptr(int8_vecs, np.int8)
-            _cen, centroid_ptr = _c_ptr(centroid, np.float32, shape=(dim,))
-            _fc, fc_ptr = _c_ptr(filter_codes if filter_mode != -1 else None, np.uint8)
-            _yr, years_ptr = _c_ptr(years if (min_year > 0 or max_year > 0) else None, np.int16)
+            _fac, factors_ptr = _c_ptr(factors, np.float32, min_size=n, name="factors")
+            _pm, proj_ptr = _c_ptr(proj_mu, np.float32, min_size=n, name="proj_mu")
+            _i8, i8_ptr = _c_ptr(int8_vecs, np.int8, min_size=n * dim, name="int8_vecs")
+            _cen, centroid_ptr = _c_ptr(centroid, np.float32, shape=(dim,), name="centroid")
+            _fc, fc_ptr = _c_ptr(
+                filter_codes if filter_mode != -1 else None,
+                np.uint8,
+                min_size=n,
+                name="filter_codes",
+            )
+            _yr, years_ptr = _c_ptr(
+                years if (min_year > 0 or max_year > 0) else None,
+                np.int16,
+                min_size=n,
+                name="years",
+            )
             scratch_ptr = (
                 int(scratch.ctypes.data)
                 if scratch is not None
@@ -241,30 +288,31 @@ def rabitq_search_topk(
             want_out = min(out_k, want_c)
             out_idx = np.empty(want_out, dtype=np.int64)
             out_score = np.empty(want_out, dtype=np.float32)
-            written = int(
-                lib.rabitq_search_topk(
-                    codes_u8.ctypes.data,
-                    factors_ptr,
-                    proj_ptr,
-                    i8_ptr,
-                    fc_ptr,
-                    years_ptr,
-                    n,
-                    dim,
-                    int(bits_per_dim),
-                    q_unit.ctypes.data,
-                    centroid_ptr,
-                    int(filter_mode),
-                    int(min_year),
-                    int(max_year),
-                    h_mode,
-                    int(want_c),
-                    int(want_out),
-                    out_idx.ctypes.data,
-                    out_score.ctypes.data,
-                    scratch_ptr,
+            with scoped_native_seed(lib, resolved_seed):
+                written = int(
+                    lib.rabitq_search_topk(
+                        codes_u8.ctypes.data,
+                        factors_ptr,
+                        proj_ptr,
+                        i8_ptr,
+                        fc_ptr,
+                        years_ptr,
+                        n,
+                        dim,
+                        int(bits_per_dim),
+                        q_unit.ctypes.data,
+                        centroid_ptr,
+                        int(filter_mode),
+                        int(min_year),
+                        int(max_year),
+                        h_mode,
+                        int(want_c),
+                        int(want_out),
+                        out_idx.ctypes.data,
+                        out_score.ctypes.data,
+                        scratch_ptr,
+                    )
                 )
-            )
             return out_idx[:written], out_score[:written]
 
     # Exact NumPy reference fallback.
@@ -297,7 +345,7 @@ def rabitq_search_topk(
             q_for_rot = (q_unit - np.float32(b_q) * mu_hat).astype(np.float32)
             base_vec = (proj_mu[pool] * np.float32(b_q)).astype(np.float32)
 
-    q_rot = hadamard_rotate(q_for_rot, rounds=h_mode) if h_mode > 0 else q_for_rot
+    q_rot = hadamard_rotate(q_for_rot, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else q_for_rot
     dots = _decode_code_dot_numpy(codes_u8[pool], q_rot, dim, bits_per_dim)
     if factors is not None:
         stage1 = (base_vec + factors[pool] * dots).astype(np.float32)
@@ -346,6 +394,7 @@ def rabitq_search_packed_topk(
     min_year: int = 0,
     max_year: int = 0,
     hadamard: bool | int = 2,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
@@ -355,16 +404,26 @@ def rabitq_search_packed_topk(
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2, 4):
         raise ValueError(f"bits_per_dim must be 1, 2, or 4, got {bits_per_dim}")
+    resolved_seed = resolve_rotation_seed(seed)
     if n <= 0 or cand_k <= 0 or out_k <= 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
 
     h_mode = _hadamard_mode(hadamard)
     stage1_bits = 1 if bits_per_dim == 1 else 2
     bpv = dim // 8 if stage1_bits == 1 else dim // 4
+    n_blocks = (n + 15) // 16
     packed_c = np.ascontiguousarray(packed_codes, dtype=np.uint8)
-    q_f32 = np.ascontiguousarray(q_vec[:dim], dtype=np.float32)
+    req_packed = n_blocks * bpv * 16
+    if packed_c.size < req_packed:
+        raise ValueError(f"packed_codes size {packed_c.size} < required {req_packed}")
+    q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
+    if q_arr.size < dim:
+        raise ValueError(f"q_vec length {q_arr.size} < dim {dim}")
+    q_f32 = np.ascontiguousarray(q_arr[:dim], dtype=np.float32)
+    if not bool(np.all(np.isfinite(q_f32))):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
     q_norm = float(np.linalg.norm(q_f32))
-    if q_norm <= 1e-8:
+    if not math.isfinite(q_norm) or q_norm <= 1e-8:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
     q_unit = (q_f32 / q_norm).astype(np.float32, copy=False)
 
@@ -374,21 +433,40 @@ def rabitq_search_packed_topk(
         basis_c = np.ascontiguousarray(basis_u, dtype=np.float32)
         if basis_c.ndim == 1:
             basis_c = basis_c[None, :]
+        if basis_c.ndim != 2 or basis_c.shape[1] != dim:
+            raise ValueError(f"basis_u shape {basis_c.shape} incompatible with dim {dim}")
         rank = int(basis_c.shape[0])
+        if not (1 <= rank <= 32):
+            raise ValueError(f"basis_u rank must be in [1, 32], got {rank}")
 
     if use_native:
         lib = load_native_lib(cache_dir)
         if lib is not None:
-            _fac, factors_ptr = _c_ptr(factors, np.float32)
-            _pm, proj_ptr = _c_ptr(proj_mu, np.float32)
-            _sq, sq_ptr = _c_ptr(subspace_q14 if rank > 0 else None, np.int16)
-            _lo2, lo2_ptr = _c_ptr(lo2_codes, np.uint8)
-            _ff, ff_ptr = _c_ptr(f_fine, np.float32)
-            _i8, i8_ptr = _c_ptr(int8_vecs, np.int8)
-            _cen, centroid_ptr = _c_ptr(centroid if rank == 0 else None, np.float32, shape=(dim,))
-            _bu, bu_ptr = _c_ptr(basis_c, np.float32)
-            _fc, fc_ptr = _c_ptr(filter_codes if filter_mode != -1 else None, np.uint8)
-            _yr, years_ptr = _c_ptr(years if (min_year > 0 or max_year > 0) else None, np.int16)
+            _fac, factors_ptr = _c_ptr(factors, np.float32, min_size=n, name="factors")
+            _pm, proj_ptr = _c_ptr(proj_mu, np.float32, min_size=n, name="proj_mu")
+            _sq, sq_ptr = _c_ptr(
+                subspace_q14 if rank > 0 else None,
+                np.int16,
+                min_size=n * rank if rank > 0 else None,
+                name="subspace_q14",
+            )
+            _lo2, lo2_ptr = _c_ptr(lo2_codes, np.uint8, min_size=n * bpv, name="lo2_codes")
+            _ff, ff_ptr = _c_ptr(f_fine, np.float32, min_size=n, name="f_fine")
+            _i8, i8_ptr = _c_ptr(int8_vecs, np.int8, min_size=n * dim, name="int8_vecs")
+            _cen, centroid_ptr = _c_ptr(centroid if rank == 0 else None, np.float32, shape=(dim,), name="centroid")
+            _bu, bu_ptr = _c_ptr(basis_c, np.float32, shape=(rank, dim) if rank > 0 else None, name="basis_u")
+            _fc, fc_ptr = _c_ptr(
+                filter_codes if filter_mode != -1 else None,
+                np.uint8,
+                min_size=n,
+                name="filter_codes",
+            )
+            _yr, years_ptr = _c_ptr(
+                years if (min_year > 0 or max_year > 0) else None,
+                np.int16,
+                min_size=n,
+                name="years",
+            )
             scratch_ptr = (
                 int(scratch.ctypes.data)
                 if scratch is not None
@@ -401,35 +479,36 @@ def rabitq_search_packed_topk(
             want_out = min(out_k, want_c)
             out_idx = np.empty(want_out, dtype=np.int64)
             out_score = np.empty(want_out, dtype=np.float32)
-            written = int(
-                lib.rabitq_search_packed_topk(
-                    packed_c.ctypes.data,
-                    factors_ptr,
-                    proj_ptr,
-                    sq_ptr,
-                    lo2_ptr,
-                    ff_ptr,
-                    i8_ptr,
-                    fc_ptr,
-                    years_ptr,
-                    n,
-                    dim,
-                    int(bits_per_dim),
-                    q_unit.ctypes.data,
-                    centroid_ptr,
-                    bu_ptr,
-                    rank,
-                    int(filter_mode),
-                    int(min_year),
-                    int(max_year),
-                    h_mode,
-                    int(want_c),
-                    int(want_out),
-                    out_idx.ctypes.data,
-                    out_score.ctypes.data,
-                    scratch_ptr,
+            with scoped_native_seed(lib, resolved_seed):
+                written = int(
+                    lib.rabitq_search_packed_topk(
+                        packed_c.ctypes.data,
+                        factors_ptr,
+                        proj_ptr,
+                        sq_ptr,
+                        lo2_ptr,
+                        ff_ptr,
+                        i8_ptr,
+                        fc_ptr,
+                        years_ptr,
+                        n,
+                        dim,
+                        int(bits_per_dim),
+                        q_unit.ctypes.data,
+                        centroid_ptr,
+                        bu_ptr,
+                        rank,
+                        int(filter_mode),
+                        int(min_year),
+                        int(max_year),
+                        h_mode,
+                        int(want_c),
+                        int(want_out),
+                        out_idx.ctypes.data,
+                        out_score.ctypes.data,
+                        scratch_ptr,
+                    )
                 )
-            )
             return out_idx[:written], out_score[:written]
 
     # Exact NumPy reference fallback: unpack block-transposed codes back to (N, bpv).
@@ -469,7 +548,7 @@ def rabitq_search_packed_topk(
             q_for_rot = (q_unit - np.float32(b_q) * mu_hat).astype(np.float32)
             base_vec = (proj_mu[pool] * np.float32(b_q)).astype(np.float32)
 
-    q_rot = hadamard_rotate(q_for_rot, rounds=h_mode) if h_mode > 0 else q_for_rot
+    q_rot = hadamard_rotate(q_for_rot, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else q_for_rot
     if stage1_bits == 1:
         dots = _decode_code_dot_numpy(pool_codes, q_rot, dim, 1)
     else:
@@ -526,6 +605,7 @@ def fused_search_topk(
     min_year: int = 0,
     max_year: int = 0,
     hadamard: bool = True,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
     scratch: npt.NDArray[np.uint16] | None = None,
@@ -548,6 +628,7 @@ def fused_search_topk(
         min_year=min_year,
         max_year=max_year,
         hadamard=1 if hadamard else 0,
+        seed=seed,
         use_native=use_native,
         cache_dir=cache_dir,
         scratch=scratch,

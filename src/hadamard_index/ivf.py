@@ -8,7 +8,12 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
-from hadamard_index._native import load_native_lib
+from hadamard_index._native import (
+    DEFAULT_ROTATION_SEED,
+    load_native_lib,
+    resolve_rotation_seed,
+    scoped_native_seed,
+)
 from hadamard_index.quantize import (
     SUPPORTED_DIMS,
     _hadamard_mode,
@@ -95,6 +100,7 @@ class IVFRaBitQIndex:
     bits_per_dim: int
     hadamard: int
     n: int
+    rotation_seed: int = DEFAULT_ROTATION_SEED
 
     @classmethod
     def build(
@@ -105,6 +111,7 @@ class IVFRaBitQIndex:
         bits_per_dim: int = 1,
         store_int8: bool = True,
         hadamard: bool | int = 2,
+        rotation_seed: int | None = None,
         n_iter: int = 15,
         seed: int = 42,
         cache_dir: Path | None = None,
@@ -113,12 +120,15 @@ class IVFRaBitQIndex:
         arr = np.ascontiguousarray(vectors, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] == 0:
             raise ValueError("vectors must be a non-empty 2D float32 array")
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError("vectors must contain only finite float32 values")
         n, dim = int(arr.shape[0]), int(arr.shape[1])
         if dim not in SUPPORTED_DIMS:
             raise ValueError(f"Unsupported dim {dim}; expected one of {SUPPORTED_DIMS}")
         if bits_per_dim not in (1, 2, 4):
             raise ValueError(f"bits_per_dim must be 1, 2, or 4, got {bits_per_dim}")
         h_mode = _hadamard_mode(hadamard)
+        rot_seed = resolve_rotation_seed(rotation_seed)
 
         norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), np.float32(1e-8))
         unit = (arr / norms).astype(np.float32)
@@ -162,21 +172,23 @@ class IVFRaBitQIndex:
             pb_e = int(list_packed_byte_offsets[c + 1])
 
             if bits_per_dim == 1:
-                enc = encode_rabitq_1bit(sub_vecs, centroid=cent, hadamard=h_mode, cache_dir=cache_dir)
+                enc = encode_rabitq_1bit(sub_vecs, centroid=cent, hadamard=h_mode, seed=rot_seed, cache_dir=cache_dir)
                 packed = fastscan_pack_blocks(enc.codes, cache_dir=cache_dir)
                 packed_codes[pb_s:pb_e] = packed.reshape(-1)
                 factors[s:e] = enc.factors
                 assert enc.proj_mu is not None
                 proj_mu[s:e] = enc.proj_mu
             elif bits_per_dim == 2:
-                enc = encode_rabitq_2bit(sub_vecs, centroid=cent, hadamard=h_mode, cache_dir=cache_dir)
+                enc = encode_rabitq_2bit(sub_vecs, centroid=cent, hadamard=h_mode, seed=rot_seed, cache_dir=cache_dir)
                 packed = fastscan_pack_blocks(enc.codes, cache_dir=cache_dir)
                 packed_codes[pb_s:pb_e] = packed.reshape(-1)
                 factors[s:e] = enc.factors
                 assert enc.proj_mu is not None
                 proj_mu[s:e] = enc.proj_mu
             else:
-                enc4 = encode_rabitq_4bit_split(sub_vecs, centroid=cent, hadamard=h_mode, cache_dir=cache_dir)
+                enc4 = encode_rabitq_4bit_split(
+                    sub_vecs, centroid=cent, hadamard=h_mode, seed=rot_seed, cache_dir=cache_dir
+                )
                 packed_codes[pb_s:pb_e] = enc4.packed_hi2.reshape(-1)
                 factors[s:e] = enc4.f_coarse
                 assert enc4.proj_mu is not None
@@ -204,6 +216,7 @@ class IVFRaBitQIndex:
             bits_per_dim=bits_per_dim,
             hadamard=h_mode,
             n=n,
+            rotation_seed=rot_seed,
         )
 
     @property
@@ -227,35 +240,43 @@ class IVFRaBitQIndex:
         cache_dir: Path | None = None,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
         """Query top `nprobe` IVF lists with pre-transposed NEON FastScan and min-heap block skipping."""
+        if out_k <= 0 or nprobe <= 0 or cand_k <= 0 or self.n == 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+        q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
+        if q_arr.size < self.dim:
+            raise ValueError(f"q_vec length {q_arr.size} < dim {self.dim}")
+        q_c = np.ascontiguousarray(q_arr[: self.dim], dtype=np.float32)
+        if not bool(np.all(np.isfinite(q_c))):
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
         lib = load_native_lib(cache_dir)
         if lib is None:
             raise RuntimeError("Native C99/NEON library is required for IVFRaBitQIndex.search")
-        q_c = np.ascontiguousarray(q_vec[: self.dim], dtype=np.float32)
         want_out = min(out_k, cand_k, self.n)
         out_idx = np.empty(want_out, dtype=np.int64)
         out_score = np.empty(want_out, dtype=np.float32)
-        written = int(
-            lib.rabitq_ivf_search_topk(
-                self.centroids.ctypes.data,
-                int(self.centroids.shape[0]),
-                self.list_offsets.ctypes.data,
-                self.list_packed_byte_offsets.ctypes.data,
-                self.orig_ids.ctypes.data,
-                self.packed_codes.ctypes.data,
-                self.factors.ctypes.data,
-                self.proj_mu.ctypes.data,
-                int(self.lo2_codes.ctypes.data) if self.lo2_codes is not None else 0,
-                int(self.f_fine.ctypes.data) if self.f_fine is not None else 0,
-                int(self.int8_vecs.ctypes.data) if self.int8_vecs is not None else 0,
-                self.dim,
-                int(self.bits_per_dim),
-                q_c.ctypes.data,
-                int(nprobe),
-                int(self.hadamard),
-                int(cand_k),
-                int(want_out),
-                out_idx.ctypes.data,
-                out_score.ctypes.data,
+        with scoped_native_seed(lib, self.rotation_seed):
+            written = int(
+                lib.rabitq_ivf_search_topk(
+                    self.centroids.ctypes.data,
+                    int(self.centroids.shape[0]),
+                    self.list_offsets.ctypes.data,
+                    self.list_packed_byte_offsets.ctypes.data,
+                    self.orig_ids.ctypes.data,
+                    self.packed_codes.ctypes.data,
+                    self.factors.ctypes.data,
+                    self.proj_mu.ctypes.data,
+                    int(self.lo2_codes.ctypes.data) if self.lo2_codes is not None else 0,
+                    int(self.f_fine.ctypes.data) if self.f_fine is not None else 0,
+                    int(self.int8_vecs.ctypes.data) if self.int8_vecs is not None else 0,
+                    self.dim,
+                    int(self.bits_per_dim),
+                    q_c.ctypes.data,
+                    int(nprobe),
+                    int(self.hadamard),
+                    int(cand_k),
+                    int(want_out),
+                    out_idx.ctypes.data,
+                    out_score.ctypes.data,
+                )
             )
-        )
         return out_idx[:written], out_score[:written]

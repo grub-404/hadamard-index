@@ -9,7 +9,12 @@ from typing import NamedTuple
 import numpy as np
 import numpy.typing as npt
 
-from hadamard_index._native import load_native_lib
+from hadamard_index._native import (
+    DEFAULT_ROTATION_SEED,
+    load_native_lib,
+    resolve_rotation_seed,
+    scoped_native_seed,
+)
 
 HADAMARD_ROTATION_TAG = "fwht_d_v1"
 HADAMARD_ROTATION_V2_TAG = "fwht_d2_v2"
@@ -64,8 +69,8 @@ LLOYD4_LEVELS = np.array(
 LLOYD4_COARSE = np.array([-1.646070, -0.514689, 0.514689, 1.646070], dtype=np.float32)
 
 _Q14_SCALE = np.float32(16383.0)
-_SPLITMIX_SEED = 0x484144414D415244
-_SIGN_CACHE: dict[int, npt.NDArray[np.float32]] = {}
+_SPLITMIX_SEED = DEFAULT_ROTATION_SEED
+_SIGN_CACHE: dict[tuple[int, int], npt.NDArray[np.float32]] = {}
 _PERM_CACHE: dict[int, npt.NDArray[np.int64]] = {}
 
 
@@ -105,12 +110,14 @@ def _hadamard_mode(hadamard: bool | int) -> int:
     return max(0, min(2, int(hadamard)))
 
 
-def _splitmix_signs(count: int) -> npt.NDArray[np.float32]:
-    cached = _SIGN_CACHE.get(count)
+def _splitmix_signs(count: int, seed: int | None = None) -> npt.NDArray[np.float32]:
+    resolved_seed = resolve_rotation_seed(seed)
+    key = (count, resolved_seed)
+    cached = _SIGN_CACHE.get(key)
     if cached is not None:
         return cached
     mask64 = (1 << 64) - 1
-    state = _SPLITMIX_SEED
+    state = resolved_seed
     out = np.empty(count, dtype=np.float32)
     for j in range(count):
         state = (state + 0x9E3779B97F4A7C15) & mask64
@@ -119,7 +126,9 @@ def _splitmix_signs(count: int) -> npt.NDArray[np.float32]:
         z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask64
         z = z ^ (z >> 31)
         out[j] = 1.0 if (z & 1) else -1.0
-    _SIGN_CACHE[count] = out
+    if len(_SIGN_CACHE) >= 64:
+        _SIGN_CACHE.clear()
+    _SIGN_CACHE[key] = out
     return out
 
 
@@ -165,7 +174,12 @@ def _normalize_and_decompose(
     return res, valid, proj_mu
 
 
-def hadamard_rotate(mat: npt.NDArray[np.float32], *, rounds: int = 1) -> npt.NDArray[np.float32]:
+def hadamard_rotate(
+    mat: npt.NDArray[np.float32],
+    *,
+    rounds: int = 1,
+    seed: int | None = None,
+) -> npt.NDArray[np.float32]:
     """Apply exact orthogonal Hadamard rotation to rows of shape (..., D), D in {128, 256, 512, 768, 1024}.
 
     - rounds=0: identity copy.
@@ -173,24 +187,26 @@ def hadamard_rotate(mat: npt.NDArray[np.float32], *, rounds: int = 1) -> npt.NDA
     - rounds=2 (fwht_d2_v2): two-round H_D * D_2 * Pi * H_D * D_1 * x with coprime permutation
       Pi(j) = (17*j + 5) mod D, breaking Kronecker-block aliasing on anisotropic/Matryoshka vectors.
     - D=768 (rounds>=1): exact 2-stage block-FWHT256 + Householder H_3 cross-block reflection.
+    - seed: optional 64-bit SplitMix64 seed (None/0 uses DEFAULT_ROTATION_SEED).
     """
     arr = np.asarray(mat, dtype=np.float32)
     orig_ndim = arr.ndim
     dim = int(arr.shape[-1])
     if dim not in SUPPORTED_DIMS:
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    resolved_seed = resolve_rotation_seed(seed)
     if rounds <= 0:
         return arr.copy()
     rows = arr.reshape(-1, dim)
 
     if dim == 768:
-        signs_all = _splitmix_signs(1536)
+        signs_all = _splitmix_signs(1536, resolved_seed)
         h0 = _fwht_pow2_rows((rows * signs_all[:768][None, :]).reshape(-1, 256), 256).reshape(-1, 3, 256)
         mean_term = (np.float32(2.0 / 3.0) * h0.sum(axis=1, keepdims=True)).astype(np.float32)
         h1 = (h0 - mean_term).reshape(-1, 768)
         out = _fwht_pow2_rows((h1 * signs_all[768:][None, :]).reshape(-1, 256), 256).reshape(-1, 768)
     else:
-        signs_all = _splitmix_signs(dim * (2 if rounds >= 2 else 1))
+        signs_all = _splitmix_signs(dim * (2 if rounds >= 2 else 1), resolved_seed)
         out = _fwht_pow2_rows(rows * signs_all[:dim][None, :], dim)
         if rounds >= 2:
             out = _fwht_pow2_rows(out[:, _coprime_perm(dim)] * signs_all[dim : dim * 2][None, :], dim)
@@ -198,17 +214,22 @@ def hadamard_rotate(mat: npt.NDArray[np.float32], *, rounds: int = 1) -> npt.NDA
     return out[0] if orig_ndim == 1 else out
 
 
-def fwht256_rotate(mat: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+def fwht256_rotate(mat: npt.NDArray[np.float32], *, seed: int | None = None) -> npt.NDArray[np.float32]:
     """Apply normalized 256-point H * D * x transform (fwht_d_v1) to rows of shape (..., 256)."""
     arr = np.asarray(mat, dtype=np.float32)
     if arr.shape[-1] != 256:
         raise ValueError(f"fwht256_rotate requires last axis 256, got {arr.shape[-1]}")
-    return hadamard_rotate(arr, rounds=1)
+    return hadamard_rotate(arr, rounds=1, seed=seed)
 
 
-def pack_bits_256(mat: npt.NDArray[np.float32], *, hadamard: bool = True) -> npt.NDArray[np.uint16]:
+def pack_bits_256(
+    mat: npt.NDArray[np.float32],
+    *,
+    hadamard: bool = True,
+    seed: int | None = None,
+) -> npt.NDArray[np.uint16]:
     """Pack sign bits of (N, 256) float32 vectors into little-endian uint16[N, 16] (32 bytes/vec)."""
-    src = fwht256_rotate(mat) if hadamard else np.asarray(mat, dtype=np.float32)
+    src = fwht256_rotate(mat, seed=seed) if hadamard else np.asarray(mat, dtype=np.float32)
     return np.packbits((src > 0.0).astype(np.uint8), axis=1, bitorder="little").view(np.uint16)
 
 
@@ -217,6 +238,7 @@ def encode_rabitq_1bit(
     *,
     centroid: npt.NDArray[np.float32] | None = None,
     hadamard: bool | int = 2,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQEncoded:
@@ -227,6 +249,7 @@ def encode_rabitq_1bit(
     n, dim = int(arr.shape[0]), int(arr.shape[1])
     if dim not in SUPPORTED_DIMS:
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    resolved_seed = resolve_rotation_seed(seed)
     h_mode = _hadamard_mode(hadamard)
     if n == 0:
         empty_proj = np.empty(0, dtype=np.float32) if centroid is not None else None
@@ -239,24 +262,25 @@ def encode_rabitq_1bit(
             out_bits = np.empty((n, dim // 8), dtype=np.uint8)
             out_factors = np.empty(n, dtype=np.float32)
             out_proj = np.empty(n, dtype=np.float32) if c_arr is not None else None
-            rc = int(
-                lib.rabitq_encode_1bit(
-                    arr.ctypes.data,
-                    n,
-                    dim,
-                    int(c_arr.ctypes.data) if c_arr is not None else 0,
-                    h_mode,
-                    out_bits.ctypes.data,
-                    out_factors.ctypes.data,
-                    int(out_proj.ctypes.data) if out_proj is not None else 0,
+            with scoped_native_seed(lib, resolved_seed):
+                rc = int(
+                    lib.rabitq_encode_1bit(
+                        arr.ctypes.data,
+                        n,
+                        dim,
+                        int(c_arr.ctypes.data) if c_arr is not None else 0,
+                        h_mode,
+                        out_bits.ctypes.data,
+                        out_factors.ctypes.data,
+                        int(out_proj.ctypes.data) if out_proj is not None else 0,
+                    )
                 )
-            )
             if rc == 0:
                 return RaBitQEncoded(out_bits, out_factors, out_proj)
 
     res, valid, proj_mu = _normalize_and_decompose(arr, c_arr)
     rho_sq = np.sum(res * res, axis=1, dtype=np.float32)
-    rot = hadamard_rotate(res, rounds=h_mode) if h_mode > 0 else res
+    rot = hadamard_rotate(res, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else res
     bits = np.packbits((rot > 0.0).astype(np.uint8), axis=1, bitorder="little")
     l1 = np.sum(np.abs(rot), axis=1, dtype=np.float32)
     factors = np.where((l1 > 1e-8) & valid, rho_sq / np.maximum(l1, 1e-8), 0.0).astype(np.float32)
@@ -268,6 +292,7 @@ def encode_rabitq_2bit(
     *,
     centroid: npt.NDArray[np.float32] | None = None,
     hadamard: bool | int = 2,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQEncoded:
@@ -278,6 +303,7 @@ def encode_rabitq_2bit(
     n, dim = int(arr.shape[0]), int(arr.shape[1])
     if dim not in SUPPORTED_DIMS:
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    resolved_seed = resolve_rotation_seed(seed)
     h_mode = _hadamard_mode(hadamard)
     if n == 0:
         empty_proj = np.empty(0, dtype=np.float32) if centroid is not None else None
@@ -290,18 +316,19 @@ def encode_rabitq_2bit(
             out_codes = np.empty((n, dim // 4), dtype=np.uint8)
             out_factors = np.empty(n, dtype=np.float32)
             out_proj = np.empty(n, dtype=np.float32) if c_arr is not None else None
-            rc = int(
-                lib.rabitq_encode_2bit(
-                    arr.ctypes.data,
-                    n,
-                    dim,
-                    int(c_arr.ctypes.data) if c_arr is not None else 0,
-                    h_mode,
-                    out_codes.ctypes.data,
-                    out_factors.ctypes.data,
-                    int(out_proj.ctypes.data) if out_proj is not None else 0,
+            with scoped_native_seed(lib, resolved_seed):
+                rc = int(
+                    lib.rabitq_encode_2bit(
+                        arr.ctypes.data,
+                        n,
+                        dim,
+                        int(c_arr.ctypes.data) if c_arr is not None else 0,
+                        h_mode,
+                        out_codes.ctypes.data,
+                        out_factors.ctypes.data,
+                        int(out_proj.ctypes.data) if out_proj is not None else 0,
+                    )
                 )
-            )
             if rc == 0:
                 return RaBitQEncoded(out_codes, out_factors, out_proj)
 
@@ -309,7 +336,7 @@ def encode_rabitq_2bit(
     rho_sq = np.sum(res * res, axis=1, dtype=np.float32)
     rho = np.sqrt(rho_sq)
     nonzero = valid & (rho > 1e-8)
-    rot = hadamard_rotate(res, rounds=h_mode) if h_mode > 0 else res
+    rot = hadamard_rotate(res, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else res
     z = np.zeros_like(rot)
     z[nonzero] = rot[nonzero] * (math.sqrt(float(dim)) / rho[nonzero, None])
     q_idx = np.digitize(z, LLOYD2_THRESH).astype(np.uint8)
@@ -455,6 +482,7 @@ def encode_rabitq_subspace(
     *,
     bits_per_dim: int = 1,
     hadamard: bool | int = 2,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQSubspaceEncoded:
@@ -467,6 +495,7 @@ def encode_rabitq_subspace(
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2):
         raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+    resolved_seed = resolve_rotation_seed(seed)
     u = np.ascontiguousarray(basis_u, dtype=np.float32)
     if u.ndim == 1:
         u = u[None, :]
@@ -490,20 +519,21 @@ def encode_rabitq_subspace(
             raw_codes = np.empty((n, bpv), dtype=np.uint8)
             factors = np.empty(n, dtype=np.float32)
             sub_q14 = np.empty((n, rank), dtype=np.int16)
-            rc = int(
-                lib.rabitq_encode_subspace(
-                    arr.ctypes.data,
-                    n,
-                    dim,
-                    int(bits_per_dim),
-                    u.ctypes.data,
-                    rank,
-                    h_mode,
-                    raw_codes.ctypes.data,
-                    factors.ctypes.data,
-                    sub_q14.ctypes.data,
+            with scoped_native_seed(lib, resolved_seed):
+                rc = int(
+                    lib.rabitq_encode_subspace(
+                        arr.ctypes.data,
+                        n,
+                        dim,
+                        int(bits_per_dim),
+                        u.ctypes.data,
+                        rank,
+                        h_mode,
+                        raw_codes.ctypes.data,
+                        factors.ctypes.data,
+                        sub_q14.ctypes.data,
+                    )
                 )
-            )
             if rc == 0:
                 packed = fastscan_pack_blocks(raw_codes, use_native=True, cache_dir=cache_dir)
                 return RaBitQSubspaceEncoded(packed, factors, sub_q14, u, n)
@@ -518,7 +548,7 @@ def encode_rabitq_subspace(
     rho_sq = np.sum(res * res, axis=1, dtype=np.float32)
     rho = np.sqrt(rho_sq)
     nonzero = valid & (rho > 1e-8)
-    rot = hadamard_rotate(res, rounds=h_mode) if h_mode > 0 else res
+    rot = hadamard_rotate(res, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else res
     if bits_per_dim == 1:
         raw_codes = np.packbits((rot > 0.0).astype(np.uint8), axis=1, bitorder="little")
         l1 = np.sum(np.abs(rot), axis=1, dtype=np.float32)
@@ -548,6 +578,7 @@ def encode_rabitq_4bit_split(
     centroid: npt.NDArray[np.float32] | None = None,
     basis_u: npt.NDArray[np.float32] | None = None,
     hadamard: bool | int = 2,
+    seed: int | None = None,
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQ4BitSplitEncoded:
@@ -558,6 +589,7 @@ def encode_rabitq_4bit_split(
     n, dim = int(arr.shape[0]), int(arr.shape[1])
     if dim not in SUPPORTED_DIMS:
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
+    resolved_seed = resolve_rotation_seed(seed)
     h_mode = _hadamard_mode(hadamard)
     bpv = dim // 4
 
@@ -594,23 +626,24 @@ def encode_rabitq_4bit_split(
             f_f = np.empty(n, dtype=np.float32)
             pm = np.empty(n, dtype=np.float32) if c_arr is not None else None
             sq14 = np.empty((n, rank), dtype=np.int16) if u is not None else None
-            rc = int(
-                lib.rabitq_encode_4bit_split(
-                    arr.ctypes.data,
-                    n,
-                    dim,
-                    int(c_arr.ctypes.data) if c_arr is not None else 0,
-                    int(u.ctypes.data) if u is not None else 0,
-                    rank,
-                    h_mode,
-                    hi2.ctypes.data,
-                    lo2.ctypes.data,
-                    f_c.ctypes.data,
-                    f_f.ctypes.data,
-                    int(pm.ctypes.data) if pm is not None else 0,
-                    int(sq14.ctypes.data) if sq14 is not None else 0,
+            with scoped_native_seed(lib, resolved_seed):
+                rc = int(
+                    lib.rabitq_encode_4bit_split(
+                        arr.ctypes.data,
+                        n,
+                        dim,
+                        int(c_arr.ctypes.data) if c_arr is not None else 0,
+                        int(u.ctypes.data) if u is not None else 0,
+                        rank,
+                        h_mode,
+                        hi2.ctypes.data,
+                        lo2.ctypes.data,
+                        f_c.ctypes.data,
+                        f_f.ctypes.data,
+                        int(pm.ctypes.data) if pm is not None else 0,
+                        int(sq14.ctypes.data) if sq14 is not None else 0,
+                    )
                 )
-            )
             if rc == 0:
                 packed_hi2 = fastscan_pack_blocks(hi2, use_native=True, cache_dir=cache_dir)
                 return RaBitQ4BitSplitEncoded(packed_hi2, lo2, f_c, f_f, pm, sq14, n)
@@ -633,7 +666,7 @@ def encode_rabitq_4bit_split(
     rho_sq = np.sum(res * res, axis=1, dtype=np.float32)
     rho = np.sqrt(rho_sq)
     nonzero = valid & (rho > 1e-8)
-    rot = hadamard_rotate(res, rounds=h_mode) if h_mode > 0 else res
+    rot = hadamard_rotate(res, rounds=h_mode, seed=resolved_seed) if h_mode > 0 else res
     z = np.zeros_like(rot)
     z[nonzero] = rot[nonzero] * (math.sqrt(float(dim)) / rho[nonzero, None])
     q4 = np.digitize(z, LLOYD4_THRESH).astype(np.uint8)

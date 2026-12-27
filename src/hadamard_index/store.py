@@ -1,4 +1,4 @@
-"""Zero-copy mmap Matryoshka Hadamard 1-bit/2-bit RaBitQ + int8 + external-content SQLite FTS5 store."""
+"""Zero-copy mmap Matryoshka Hadamard 1-bit/2-bit RaBitQ + int8 + external-content SQLite FTS5 store (hardened)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any, Literal
 import numpy as np
 import numpy.typing as npt
 
-from hadamard_index._native import native_scan_available
+from hadamard_index._native import native_scan_available, resolve_rotation_seed
 from hadamard_index.fastscan import rabitq_search_topk
 from hadamard_index.quantize import (
     HADAMARD_ROTATION_TAG,
@@ -30,6 +31,28 @@ from hadamard_index.quantize import (
 )
 
 _FTS_TOK_RE = re.compile(r"[A-Za-z0-9]{2,}")
+_SQL_CHUNK = 500
+
+
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink path in index store: {path}")
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    _reject_symlink(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_path.replace(path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class HadamardStore:
@@ -43,6 +66,7 @@ class HadamardStore:
         bits_per_dim: int = 1,
         hadamard: bool = True,
         rotation_rounds: int = 2,
+        seed: int | None = None,
         rabitq: bool = True,
         store_int8: bool = True,
         centroid: npt.NDArray[np.float32] | None = None,
@@ -51,8 +75,11 @@ class HadamardStore:
             raise ValueError(f"Unsupported dim {dim}; expected one of {SUPPORTED_DIMS}")
         if bits_per_dim not in (1, 2):
             raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+        resolved_seed = resolve_rotation_seed(seed)
 
-        self.root = Path(root).expanduser().resolve()
+        raw_root = Path(root).expanduser()
+        _reject_symlink(raw_root)
+        self.root = raw_root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.meta_path = self.root / "meta.json"
         self.codes_path = self.root / "codes.bin"
@@ -63,31 +90,54 @@ class HadamardStore:
         self.db_path = self.root / "docs.sqlite"
         self._lock = threading.Lock()
 
+        for p in (
+            self.meta_path,
+            self.codes_path,
+            self.years_path,
+            self.factors_path,
+            self.proj_mu_path,
+            self.centroid_path,
+            self.db_path,
+        ):
+            _reject_symlink(p)
+
         self.dim = dim
         self.bits_per_dim = bits_per_dim
         self.hadamard = hadamard
         self.rotation_rounds = (max(1, min(2, int(rotation_rounds)))) if hadamard else 0
+        self.rotation_seed = resolved_seed
         self.rabitq = rabitq
         self.store_int8 = store_int8
         self.centroid: npt.NDArray[np.float32] | None = None
 
         if self.meta_path.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-                self.dim = int(meta.get("dim", dim))
-                self.bits_per_dim = int(meta.get("bits_per_dim", 1))
-                rot_tag = str(meta.get("bits_rotation", "none"))
-                if rot_tag == HADAMARD_ROTATION_V2_TAG:
-                    self.hadamard = True
-                    self.rotation_rounds = 2
-                elif rot_tag == HADAMARD_ROTATION_TAG:
-                    self.hadamard = True
-                    self.rotation_rounds = 1
-                else:
-                    self.hadamard = False
-                    self.rotation_rounds = 0
-                self.rabitq = bool(meta.get("rabitq", self.factors_path.is_file()))
-                self.store_int8 = bool(meta.get("store_int8", True))
+            raw_meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_meta, dict):
+                raise ValueError("Invalid meta.json: expected JSON object")
+            loaded_dim = int(raw_meta.get("dim", dim))
+            loaded_bits = int(raw_meta.get("bits_per_dim", 1))
+            if loaded_dim not in SUPPORTED_DIMS:
+                raise ValueError(f"Invalid meta.json dim {loaded_dim}; expected one of {SUPPORTED_DIMS}")
+            if loaded_bits not in (1, 2):
+                raise ValueError(f"Invalid meta.json bits_per_dim {loaded_bits}; expected 1 or 2")
+            self.dim = loaded_dim
+            self.bits_per_dim = loaded_bits
+            rot_tag = str(raw_meta.get("bits_rotation", "none"))
+            if rot_tag == HADAMARD_ROTATION_V2_TAG:
+                self.hadamard = True
+                self.rotation_rounds = 2
+            elif rot_tag == HADAMARD_ROTATION_TAG:
+                self.hadamard = True
+                self.rotation_rounds = 1
+            elif rot_tag == "none":
+                self.hadamard = False
+                self.rotation_rounds = 0
+            else:
+                raise ValueError(f"Invalid meta.json bits_rotation: {rot_tag!r}")
+            self.rabitq = bool(raw_meta.get("rabitq", self.factors_path.is_file()))
+            self.store_int8 = bool(raw_meta.get("store_int8", True))
+            if "rotation_seed" in raw_meta and raw_meta["rotation_seed"] is not None:
+                self.rotation_seed = resolve_rotation_seed(int(raw_meta["rotation_seed"]))
 
         self._bytes_per_code = self.dim // 8 if self.bits_per_dim == 1 else self.dim // 4
         if self.dim == 256 and self.bits_per_dim == 1:
@@ -95,13 +145,20 @@ class HadamardStore:
         else:
             self.bits_path = self.root / f"codes_{self.dim}_{self.bits_per_dim}b.bin"
         self.int8_path = self.root / f"int8_{self.dim}.bin"
+        _reject_symlink(self.bits_path)
+        _reject_symlink(self.int8_path)
 
         if centroid is not None:
             c_arr = np.ascontiguousarray(centroid, dtype=np.float32).reshape(self.dim)
+            if not bool(np.all(np.isfinite(c_arr))):
+                raise ValueError("centroid must contain only finite float32 values")
             self.centroid = c_arr
-            self.centroid_path.write_bytes(c_arr.tobytes())
+            _atomic_write_bytes(self.centroid_path, c_arr.tobytes())
         elif self.centroid_path.is_file() and self.centroid_path.stat().st_size == self.dim * 4:
-            self.centroid = np.frombuffer(self.centroid_path.read_bytes(), dtype=np.float32).copy()
+            loaded_c = np.frombuffer(self.centroid_path.read_bytes(), dtype=np.float32).copy()
+            if not bool(np.all(np.isfinite(loaded_c))):
+                raise ValueError("Corrupted centroid.bin: non-finite float32 values")
+            self.centroid = loaded_c
 
         self.n = 0
         self.bits: npt.NDArray[np.uint8] = np.empty((0, self._bytes_per_code), dtype=np.uint8)
@@ -115,6 +172,7 @@ class HadamardStore:
         self._scratch: npt.NDArray[np.uint16] = np.empty(0, dtype=np.uint16)
 
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.execute("PRAGMA trusted_schema = OFF")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute(
@@ -163,12 +221,13 @@ class HadamardStore:
             "dim": int(self.dim),
             "bits_per_dim": int(self.bits_per_dim),
             "bits_rotation": self._rotation_tag(),
+            "rotation_seed": int(self.rotation_seed),
             "rabitq": bool(self.rabitq),
             "store_int8": bool(self.store_int8),
             "has_centroid": self.centroid is not None,
             "bytes_per_vector": self._nominal_bytes_per_vector(),
         }
-        self.meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _atomic_write_bytes(self.meta_path, json.dumps(payload, indent=2).encode("utf-8"))
 
     def _close_mmaps(self) -> None:
         for arr in (self.bits, self.factors, self.proj_mu, self.int8, self.codes, self.years):
@@ -188,6 +247,15 @@ class HadamardStore:
     def reload_tail(self) -> int:
         with self._lock:
             self._close_mmaps()
+            for p in (
+                self.bits_path,
+                self.int8_path,
+                self.factors_path,
+                self.proj_mu_path,
+                self.codes_path,
+                self.years_path,
+            ):
+                _reject_symlink(p)
             n_bits = (self.bits_path.stat().st_size // self._bytes_per_code) if self.bits_path.is_file() else 0
             n = n_bits
             if self.store_int8:
@@ -244,44 +312,85 @@ class HadamardStore:
         codes: Sequence[int] | None = None,
         years: Sequence[int] | None = None,
     ) -> int:
-        vecs = np.asarray(vectors, dtype=np.float32).reshape(-1, self.dim)
         m = len(doc_ids)
         if m == 0:
             return 0
-        if vecs.shape[0] != m:
-            raise ValueError(f"doc_ids length {m} != vectors rows {vecs.shape[0]}")
+        vecs = np.asarray(vectors, dtype=np.float32)
+        if vecs.size != m * self.dim:
+            raise ValueError(f"vectors size {vecs.size} != len(doc_ids) * dim ({m * self.dim})")
+        vecs = vecs.reshape(m, self.dim)
+        if not bool(np.all(np.isfinite(vecs))):
+            raise ValueError("vectors must contain only finite float32 values")
+
+        for opt_name, opt_seq in (
+            ("titles", titles),
+            ("bodies", bodies),
+            ("metadata", metadata),
+            ("codes", codes),
+            ("years", years),
+        ):
+            if opt_seq is not None and len(opt_seq) != m:
+                raise ValueError(f"{opt_name} length {len(opt_seq)} != doc_ids length {m}")
+
+        if codes is not None:
+            for c_val in codes:
+                ci = int(c_val)
+                if not (0 <= ci <= 255):
+                    raise ValueError(f"code value {ci} out of uint8 range [0, 255]")
+        if years is not None:
+            for y_val in years:
+                yi = int(y_val)
+                if not (-32768 <= yi <= 32767):
+                    raise ValueError(f"year value {yi} out of int16 range [-32768, 32767]")
 
         with self._lock:
-            existing = {
-                str(r[0])
-                for r in self.conn.execute(
-                    f"SELECT doc_id FROM docs WHERE doc_id IN ({','.join('?' for _ in doc_ids)})",
-                    list(doc_ids),
-                ).fetchall()
-            }
-            keep_idx = [i for i, did in enumerate(doc_ids) if did not in existing]
+            existing: set[str] = set()
+            str_ids = [str(d) for d in doc_ids]
+            for s in range(0, m, _SQL_CHUNK):
+                chunk_ids = str_ids[s : s + _SQL_CHUNK]
+                ph = ",".join("?" for _ in chunk_ids)
+                for row in self.conn.execute(f"SELECT doc_id FROM docs WHERE doc_id IN ({ph})", chunk_ids).fetchall():
+                    existing.add(str(row[0]))
+
+            seen_batch: set[str] = set()
+            keep_idx: list[int] = []
+            for i, did in enumerate(str_ids):
+                if did not in existing and did not in seen_batch:
+                    seen_batch.add(did)
+                    keep_idx.append(i)
             if not keep_idx:
                 return 0
+
             keep_vecs = vecs[keep_idx]
             if self.bits_per_dim == 1:
                 enc = encode_rabitq_1bit(
                     keep_vecs,
                     centroid=self.centroid,
                     hadamard=self.rotation_rounds,
-                    cache_dir=self.root,
+                    seed=self.rotation_seed,
                 )
             else:
                 enc = encode_rabitq_2bit(
                     keep_vecs,
                     centroid=self.centroid,
                     hadamard=self.rotation_rounds,
-                    cache_dir=self.root,
+                    seed=self.rotation_seed,
                 )
             new_i8: npt.NDArray[np.int8] | None = None
             if self.store_int8:
-                new_i8, _ = quantize_int8(keep_vecs, cache_dir=self.root)
-            new_codes = np.asarray([int(codes[i]) if codes else 0 for i in keep_idx], dtype=np.uint8)
-            new_years = np.asarray([int(years[i]) if years else 0 for i in keep_idx], dtype=np.int16)
+                new_i8, _ = quantize_int8(keep_vecs)
+            new_codes = np.asarray([int(codes[i]) if codes is not None else 0 for i in keep_idx], dtype=np.uint8)
+            new_years = np.asarray([int(years[i]) if years is not None else 0 for i in keep_idx], dtype=np.int16)
+
+            for p in (
+                self.bits_path,
+                self.factors_path,
+                self.proj_mu_path,
+                self.int8_path,
+                self.codes_path,
+                self.years_path,
+            ):
+                _reject_symlink(p)
 
             orig_bits = self.bits_path.stat().st_size if self.bits_path.is_file() else 0
             orig_fac = self.factors_path.stat().st_size if self.factors_path.is_file() else 0
@@ -294,12 +403,12 @@ class HadamardStore:
             rows = [
                 (
                     base_idx + j,
-                    str(doc_ids[i]),
+                    str_ids[i],
                     int(new_codes[j]),
                     int(new_years[j]),
-                    str(titles[i]) if titles else "",
-                    str(bodies[i]) if bodies else "",
-                    json.dumps(metadata[i], ensure_ascii=False) if metadata else "{}",
+                    str(titles[i]) if titles is not None else "",
+                    str(bodies[i]) if bodies is not None else "",
+                    json.dumps(metadata[i], ensure_ascii=False) if metadata is not None else "{}",
                 )
                 for j, i in enumerate(keep_idx)
             ]
@@ -337,7 +446,7 @@ class HadamardStore:
                     (self.codes_path, orig_codes),
                     (self.years_path, orig_years),
                 ):
-                    if p.is_file():
+                    if p.is_file() and not p.is_symlink():
                         with contextlib.suppress(OSError):
                             os.truncate(p, sz)
                 raise
@@ -346,6 +455,8 @@ class HadamardStore:
 
     def _matches_filters(self, idx: int, filter_code: int, min_year: int, max_year: int) -> bool:
         if filter_code != -1:
+            if filter_code < -3 or filter_code >= 256:
+                return False
             c = int(self.codes[idx])
             if filter_code == -2 and c not in (0, 6):
                 return False
@@ -386,13 +497,15 @@ class HadamardStore:
             dot = float(np.dot(LLOYD2_LEVELS[q_idx], q_rot))
         base = float(self.proj_mu[idx]) * b_q if self.proj_mu is not None else 0.0
         if self.factors is not None:
-            return base + float(self.factors[idx]) * dot
+            est = base + float(self.factors[idx]) * dot
+            return est if math.isfinite(est) else -1e30
         default_scale = (
             1.25331414 / math.sqrt(float(self.dim))
             if self.bits_per_dim == 1
             else 1.0 / (0.88253 * math.sqrt(float(self.dim)))
         )
-        return base + default_scale * dot
+        est = base + default_scale * dot
+        return est if math.isfinite(est) else -1e30
 
     def search(
         self,
@@ -409,12 +522,19 @@ class HadamardStore:
         max_year: int = 0,
         cand_k: int = 256,
     ) -> list[dict[str, Any]]:
+        q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
+        if q_arr.size < self.dim:
+            raise ValueError(f"q_vec length {q_arr.size} < dim {self.dim}")
+        q_slice = np.ascontiguousarray(q_arr[: self.dim], dtype=np.float32)
+        if not bool(np.all(np.isfinite(q_slice))):
+            raise ValueError("q_vec must contain only finite float32 values")
+
         with self._lock:
             if self.n == 0 or top_k <= 0:
                 return []
             idxs, coss = rabitq_search_topk(
                 self.bits,
-                q_vec,
+                q_slice,
                 max(cand_k, top_k * 8),
                 max(top_k * 2, 32),
                 dim=self.dim,
@@ -429,7 +549,7 @@ class HadamardStore:
                 min_year=min_year,
                 max_year=max_year,
                 hadamard=self.rotation_rounds,
-                cache_dir=self.root,
+                seed=self.rotation_seed,
                 scratch=self._scratch,
             )
             scores: dict[int, float] = {int(i): float(c) for i, c in zip(idxs, coss, strict=True)}
@@ -447,8 +567,7 @@ class HadamardStore:
                             "ORDER BY bm25(docs_fts) LIMIT 64",
                             (fts_q,),
                         ).fetchall()
-                        q_unit = np.asarray(q_vec[: self.dim], dtype=np.float32)
-                        q_unit = (q_unit / np.float32(max(float(np.linalg.norm(q_unit)), 1e-8))).astype(np.float32)
+                        q_unit = (q_slice / np.float32(max(float(np.linalg.norm(q_slice)), 1e-8))).astype(np.float32)
                         q_for_rot = q_unit
                         b_q = 0.0
                         if self.centroid is not None and self.proj_mu is not None:
@@ -458,7 +577,7 @@ class HadamardStore:
                                 b_q = float(np.dot(q_unit, mu_hat))
                                 q_for_rot = (q_unit - np.float32(b_q) * mu_hat).astype(np.float32)
                         q_rot = (
-                            hadamard_rotate(q_for_rot, rounds=self.rotation_rounds)
+                            hadamard_rotate(q_for_rot, rounds=self.rotation_rounds, seed=self.rotation_seed)
                             if self.rotation_rounds > 0
                             else q_for_rot
                         )
@@ -478,11 +597,17 @@ class HadamardStore:
                                 break
             if not scores:
                 return []
-            ph = ",".join("?" for _ in scores)
-            rows = self.conn.execute(
-                f"SELECT idx, doc_id, code, year, title, body, meta_json FROM docs WHERE idx IN ({ph})",
-                list(scores),
-            ).fetchall()
+            score_keys = list(scores)
+            rows: list[Any] = []
+            for s in range(0, len(score_keys), _SQL_CHUNK):
+                chunk_keys = score_keys[s : s + _SQL_CHUNK]
+                ph = ",".join("?" for _ in chunk_keys)
+                rows.extend(
+                    self.conn.execute(
+                        f"SELECT idx, doc_id, code, year, title, body, meta_json FROM docs WHERE idx IN ({ph})",
+                        chunk_keys,
+                    ).fetchall()
+                )
 
         out: list[dict[str, Any]] = []
         k_rrf = max(int(rrf_k), 1)
@@ -495,6 +620,12 @@ class HadamardStore:
                 final_score = s_vec + s_fts
             else:
                 final_score = vec_cos + fts_boost.get(i, 0.0)
+            try:
+                parsed_meta = json.loads(str(meta_json))
+                if not isinstance(parsed_meta, dict):
+                    parsed_meta = {}
+            except (ValueError, TypeError):
+                parsed_meta = {}
             out.append(
                 {
                     "doc_id": str(did),
@@ -502,7 +633,7 @@ class HadamardStore:
                     "year": int(year),
                     "title": str(title),
                     "body": str(body),
-                    "metadata": json.loads(str(meta_json)),
+                    "metadata": parsed_meta,
                     "vec_cos": round(vec_cos, 4),
                     "score": round(final_score, 6 if fusion == "rrf" else 4),
                 }
@@ -519,18 +650,19 @@ class HadamardStore:
             self.codes_path,
             self.years_path,
         )
-        vec_bytes = sum(p.stat().st_size for p in paths if p.is_file())
-        db_bytes = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        vec_bytes = sum(p.stat().st_size for p in paths if p.is_file() and not p.is_symlink())
+        db_bytes = self.db_path.stat().st_size if (self.db_path.is_file() and not self.db_path.is_symlink()) else 0
         return {
             "n_vectors": self.n,
             "dim": self.dim,
             "bits_per_dim": self.bits_per_dim,
             "hadamard": self.hadamard,
             "bits_rotation": self._rotation_tag(),
+            "rotation_seed": int(self.rotation_seed),
             "rabitq": self.rabitq,
             "store_int8": self.store_int8,
             "has_centroid": self.centroid is not None,
-            "native_neon": native_scan_available(self.root),
+            "native_neon": native_scan_available(),
             "vector_bytes": vec_bytes,
             "sqlite_bytes": db_bytes,
             "bytes_per_vector": round(vec_bytes / self.n, 1) if self.n else 0.0,

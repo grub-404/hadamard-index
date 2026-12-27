@@ -6,15 +6,16 @@ No server daemon, no HNSW graph RAM tax, no C++ template sprawl — just memory-
 
 Built for `128-d`, `256-d`, `512-d`, `768-d`, and `1024-d` dense & Matryoshka embeddings (e.g. `embeddinggemma`, OpenAI/Nomic/Qwen3 embeddings, CLIP/SigLIP multimodal vectors):
 
-- **Zero-transpose pre-packed 16-vector NEON FastScan (`v0.3`)**: deletes all 48 NEON `vtrn` instructions/chunk from the hot loop, cutting full-scan latency by **17–36%** (`0.353 ms` at 100k 256-d, `0.911 ms` at 100k 768-d)
-- **52 bytes/vec (`256-d` 1-bit PCA-8 Subspace RaBitQ-v3, zero `int8`)**: **100.0% Stage-1 Recall@128**, **82.8% Recall@20**, cosine RMSE **`0.0070`** in **`0.433 ms`** per 100k vectors (**19.7× smaller** than `float32`)
+- **Zero-transpose pre-packed 16-vector NEON FastScan (`v0.3`)**: deletes all 48 NEON `vtrn` instructions/chunk from the hot loop, cutting full-scan latency by **30–40%** (`0.342 ms` at 100k 256-d, `0.795 ms` at 100k 768-d, `1.736 ms` at 500k 256-d)
+- **52 bytes/vec (`256-d` 1-bit PCA-8 Subspace RaBitQ-v3, zero `int8`)**: **100.0% Stage-1 Recall@128**, **82.8% Recall@20**, cosine RMSE **`0.0070`** in **`0.452 ms`** per 100k vectors (**19.7× smaller** than `float32`)
 - **140–152 bytes/vec (`256-d` Hierarchical 2+2 = 4-bit Split RaBitQ-v3, zero `int8`)**: zero duplicate bits — Stage 1 scans pre-packed `hi2` (`64 B/vec`), Stage 2 refines top candidates with `lo2` (`64 B/vec`) to hit **96.2–98.4% Recall@10**, cosine RMSE **`0.0006–0.0008`** — matching or beating `int8` at **<50% RAM** across `256-d`, `512-d`, and `768-d`!
-- **Multi-centroid IVF-RaBitQ (`IVFRaBitQIndex`)** with local orthogonal cluster decomposition & single-pass NEON `vmaxvq_f32` block pruning: **`0.196 ms` (5,102 QPS)** at **97.6% R@10 / 98.6% R@20** on 100k clustered 256-d, and **`0.460 ms` (2,174 QPS)** at **97.2% R@10** on 100k anisotropic 768-d
+- **Multi-centroid IVF-RaBitQ (`IVFRaBitQIndex`)** with local orthogonal cluster decomposition & single-pass NEON `vmaxnmvq_f32` block pruning: **`0.232 ms` (4,310 QPS)** on 100k clustered 256-d, **`0.767 ms` (1,304 QPS)** on **500k vectors** at **97.6% R@10 / 97.9% R@20** (single core!), and **`0.489 ms` (2,045 QPS)** on 100k 768-d
+- **Hardened C99/FFI/SQLite security**: SHA-256 pinned user-private native cache (`0700`, no shared-lib execution from untrusted index folders), NaN/Inf-proof NEON histogram bounds, overflow guards, symlink rejection, `PRAGMA trusted_schema = OFF`, and CI **ASan + UBSan** adversarial fuzzing ([**SECURITY.md**](SECURITY.md))
 - **Two-round orthogonal Hadamard rotation (`fwht_d2_v2`)**: $P = \mathbf{H}_D \mathbf{D}_2 \Pi \mathbf{H}_D \mathbf{D}_1$ breaks Kronecker-block aliasing on anisotropic/Matryoshka outlier channels; $D = 768$ uses exact 3-block FWHT256 + Householder $\mathbf{H}_3$ mixing with zero padding
-- **Single-file C99 shared library** (`make lib` $\to$ `libhadamard_index.dylib`/`.so` + [`include/hadamard_index.h`](include/hadamard_index.h)), zero warnings (`-Wall -Wextra -Werror`), drop-in **Python, Rust, Node/Electron, and Swift** FFI
+- **Single-file C99 shared library** (`make lib` $\to$ `libhadamard_index.dylib`/`.so` + [`include/hadamard_index.h`](include/hadamard_index.h)), zero warnings (`-Wall -Wextra -Werror -fstack-protector-strong`), drop-in **Python, Rust, Node/Electron, and Swift** FFI
 - **Embedded SQLite FTS5 hybrid search**: atomic tail append + rollback, `<1 ms` zero-copy `mmap` hot reload (`reload_tail()`), **orthogonal nuisance projection** `(I - alpha U^T U) q`, and **convex or Reciprocal Rank Fusion (`rrf`)** with metadata filters
 
-See [**RESEARCH.md**](RESEARCH.md) for the mathematical derivations, formal bounds, and full Pareto benchmark tables.
+See [**RESEARCH.md**](RESEARCH.md) for the mathematical derivations, formal bounds, and full Pareto benchmark tables, and [**SECURITY.md**](SECURITY.md) for the threat model and sanitizer verification.
 
 ---
 
@@ -32,21 +33,23 @@ Single-core Apple M3 Pro (`arm64` NEON, `cand_k=256` at 100k, `cand_k=512` at 50
 
 | Corpus | Method | B/vec | R@10 | R@20 | S1@128 | Top-20 RMSE | p50 (ms) | QPS |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Anisotropic 100k (256-d) | 1-bit Raw Hamming (no rot) | 32 | 0.098 | 0.051 | 0.106 | — | 0.201 | 4,975 |
-| Anisotropic 100k (256-d) | 1-bit RaBitQ-v3 Packed (orth-cen) | 40 | 0.486 | 0.521 | 0.978 | 0.0279 | 0.353 | 2,833 |
-| Anisotropic 100k (256-d) | **1-bit PCA-8 Subspace RaBitQ-v3** | **52** | **0.784** | **0.828** | **1.000** | **0.0070** | **0.433** | **2,309** |
-| Anisotropic 100k (256-d) | **2-bit PCA-8 Subspace RaBitQ-v3** | **84** | **0.894** | **0.908** | **1.000** | **0.0030** | **0.755** | **1,325** |
-| Anisotropic 100k (256-d) | **IVF-64 (p=12) 4-bit Split (zero int8)** | **148** | **0.934** | **0.943** | **0.994** | **0.0016** | **0.282** | **3,546** |
-| Anisotropic 100k (256-d) | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **152** | **0.962** | **0.976** | **1.000** | **0.0008** | **0.757** | **1,321** |
-| Anisotropic 100k (256-d) | **IVF-64 (p=12) 1-bit + `int8`** | **304** | **0.968** | **0.971** | **0.992** | **0.0006** | **0.234** | **4,274** |
-| Clustered 100k (256-d) | **IVF-64 (p=12) 4-bit Split (zero int8)** | **148** | **0.922** | **0.931** | **1.000** | **0.0021** | **0.264** | **3,788** |
-| Clustered 100k (256-d) | **IVF-64 (p=12) 1-bit + `int8`** | **304** | **0.976** | **0.986** | **0.980** | **0.0003** | **0.196** | **5,102** |
-| Clustered 500k (256-d) | **IVF-128 (p=16) 1-bit + `int8`** | **304** | **0.976** | **0.979** | **0.960** | **0.0003** | 4.1× faster than full scan | — |
-| Anisotropic 100k (512-d) | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **280** | **0.984** | **0.974** | **1.000** | **0.0006** | **1.244** | **804** |
-| Anisotropic 100k (512-d) | **IVF-64 (p=12) 1-bit + `int8`** | **592** | **0.976** | **0.973** | **1.000** | **0.0008** | **0.411** | **2,433** |
-| Anisotropic 100k (768-d) | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **408** | **0.974** | **0.981** | **1.000** | **0.0006** | **2.131** | **469** |
-| Anisotropic 100k (768-d) | **1-bit RaBitQ-v3 Packed + `int8`** | **872** | **0.974** | **0.970** | **0.998** | **0.0009** | **0.911** | **1,098** |
-| Anisotropic 100k (768-d) | **IVF-64 (p=12) 1-bit + `int8`** | **880** | **0.972** | **0.966** | **0.998** | **0.0009** | **0.460** | **2,174** |
+| Anisotropic 100k (256-d) | 1-bit Raw Hamming (no rot) | 32 | 0.098 | 0.051 | 0.106 | — | 0.216 | 4,630 |
+| Anisotropic 100k (256-d) | 1-bit RaBitQ-v3 Packed (orth-cen) | 40 | 0.486 | 0.521 | 0.978 | 0.0279 | 0.383 | 2,611 |
+| Anisotropic 100k (256-d) | **1-bit PCA-8 Subspace RaBitQ-v3** | **52** | **0.784** | **0.828** | **1.000** | **0.0070** | **0.452** | **2,212** |
+| Anisotropic 100k (256-d) | **2-bit PCA-8 Subspace RaBitQ-v3** | **84** | **0.894** | **0.908** | **1.000** | **0.0030** | **0.662** | **1,511** |
+| Anisotropic 100k (256-d) | **IVF-64 (p=12) 4-bit Split (zero int8)** | **148** | **0.934** | **0.943** | **0.994** | **0.0016** | **0.340** | **2,941** |
+| Anisotropic 100k (256-d) | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **152** | **0.962** | **0.976** | **1.000** | **0.0008** | **0.680** | **1,471** |
+| Anisotropic 100k (256-d) | **IVF-64 (p=12) 1-bit + `int8`** | **304** | **0.968** | **0.971** | **0.992** | **0.0006** | **0.255** | **3,922** |
+| Clustered 100k (256-d) | **IVF-64 (p=12) 4-bit Split (zero int8)** | **148** | **0.922** | **0.931** | **1.000** | **0.0021** | **0.310** | **3,226** |
+| Clustered 100k (256-d) | **IVF-64 (p=12) 1-bit + `int8`** | **304** | **0.976** | **0.986** | **0.980** | **0.0003** | **0.232** | **4,310** |
+| Clustered 500k (256-d) | **IVF-128 (p=16) 4-bit Split (zero int8)** | **148** | **0.910** | **0.902** | **1.000** | **0.0017** | **0.876** | **1,142** |
+| Clustered 500k (256-d) | **IVF-128 (p=16) 1-bit + `int8`** | **304** | **0.976** | **0.979** | **0.960** | **0.0003** | **0.767** | **1,304** |
+| Clustered 500k (256-d) | **2-bit RaBitQ-v3 Packed + `int8`** | **328** | **0.976** | **0.979** | **0.950** | **0.0003** | **2.614** | **383** |
+| Anisotropic 100k (512-d) | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **280** | **0.984** | **0.974** | **1.000** | **0.0006** | **1.599** | **625** |
+| Anisotropic 100k (512-d) | **IVF-64 (p=12) 4-bit Split (zero int8)** | **277** | **0.954** | **0.949** | **1.000** | **0.0011** | **0.579** | **1,727** |
+| Anisotropic 100k (768-d) | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **408** | **0.974** | **0.981** | **1.000** | **0.0006** | **1.630** | **613** |
+| Anisotropic 100k (768-d) | **1-bit RaBitQ-v3 Packed + `int8`** | **872** | **0.974** | **0.970** | **0.998** | **0.0009** | **0.795** | **1,258** |
+| Anisotropic 100k (768-d) | **IVF-64 (p=12) 1-bit + `int8`** | **880** | **0.972** | **0.966** | **0.998** | **0.0009** | **0.489** | **2,045** |
 
 Reproduce:
 ```bash
@@ -155,7 +158,7 @@ Build `libhadamard_index.dylib` (macOS) or `libhadamard_index.so` (Linux):
 make lib
 ```
 
-- **C ABI header:** [`include/hadamard_index.h`](include/hadamard_index.h) — `hadamard_rotate_ex_f32`, `rabitq_encode_1bit`, `rabitq_encode_2bit`, `rabitq_encode_subspace`, `rabitq_encode_4bit_split`, `fastscan_pack_blocks`, `quantize_int8_rows`, `rabitq_search_topk`, `rabitq_search_packed_topk`, `rabitq_ivf_search_topk`, plus `hamming_topk_u64` and `search_topk_u64_i8`
+- **C ABI header:** [`include/hadamard_index.h`](include/hadamard_index.h) — `hadamard_rotate_ex_f32`, `hadamard_rotate_seeded_f32`, `hadamard_set_thread_seed`, `rabitq_encode_1bit`, `rabitq_encode_2bit`, `rabitq_encode_subspace`, `rabitq_encode_4bit_split`, `fastscan_pack_blocks`, `quantize_int8_rows`, `rabitq_search_topk`, `rabitq_search_packed_topk`, `rabitq_ivf_search_topk`, plus `hamming_topk_u64` and `search_topk_u64_i8`
 - **Rust FFI:** [`examples/rust_ffi.rs`](examples/rust_ffi.rs)
   ```bash
   rustc -O examples/rust_ffi.rs -L . -l hadamard_index -C link-arg=-Wl,-rpath,. -o /tmp/hadamard_rust_demo
