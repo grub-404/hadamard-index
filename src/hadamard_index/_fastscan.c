@@ -52,7 +52,6 @@ uint64_t hadamard_get_thread_seed(void) {
     return hi_thread_seed;
 }
 
-/* Optimal 2-bit (4-level) Lloyd-Max quantizer for N(0, 1) (Lloyd 1982). */
 static const float HI_LLOYD2_THRESH[3] = {
     -0.98159883f,
     0.0f,
@@ -91,14 +90,6 @@ static inline void fwht_pow2_inplace(float *buf, size_t n) {
     }
 }
 
-/* Exact orthogonal Hadamard rotation for Matryoshka dims {128, 256, 512, 768, 1024}.
- * - mode == 0: identity copy.
- * - mode == 1 (fwht_d_v1): single-round H_d * D (bit-identical to v0.1 at dim=256).
- * - mode == 2 (fwht_d2_v2): two-round H_d * D_2 * Pi * H_d * D_1 with coprime strided
- *   permutation Pi(j) = (17*j + 5) mod dim, eliminating Kronecker-block aliasing on
- *   anisotropic / Matryoshka embeddings.
- * - dim == 768 (mode 1 or 2): 2-stage block-FWHT256 + exact orthogonal Householder H_3.
- */
 int hadamard_rotate_seeded_f32(const float *in, float *out, size_t dim, int mode, uint64_t seed) {
     if (in == NULL || out == NULL || !is_supported_dim(dim)) {
         return -1;
@@ -160,7 +151,7 @@ int hadamard_rotate_seeded_f32(const float *in, float *out, size_t dim, int mode
     }
 
     if (mode >= 2) {
-        /* Coprime affine permutation Pi(j) = (17*j + 5) mod dim + second sign flip + FWHT. */
+
         float tmp[HI_MAX_DIM];
         const size_t mask = dim - 1u;
         for (size_t j = 0; j < dim; j++) {
@@ -197,7 +188,7 @@ static inline float normalize_vec_f32(const float *in, float *out, size_t dim) {
         nsq += x * x;
     }
     if (!HI_ISFINITE(nsq)) {
-        /* Rescale by max_abs to avoid squaring overflow on finite large vectors (e.g. >1e20). */
+
         float max_abs = 0.0f;
         for (size_t j = 0; j < dim; j++) {
             float a = HI_FABSF(in[j]);
@@ -871,7 +862,7 @@ static inline uint16_t rabitq_quantize_est(float est) {
 }
 
 #if HADAMARD_NEON
-/* NaN-safe NEON float32x4 -> uint16x8 bucket quantization strictly bounded to [1, 16383]. */
+
 static inline uint16x8_t rabitq_quantize_vec8_neon(
     float32x4_t x0,
     float32x4_t x1,
@@ -1015,7 +1006,6 @@ size_t rabitq_search_topk(
         return 0;
     }
 
-    /* Orthogonal centroid decomposition: q_unit = b_q * mu_hat + q_perp (q_perp perp mu_hat). */
     float q_perp[HI_MAX_DIM];
     float b_q = 0.0f;
     int has_orth_mu = 0;
@@ -1058,7 +1048,7 @@ size_t rabitq_search_topk(
     uint8_t tbl_hi_arr[HI_MAX_BYTES_PER_VEC][16];
     float scale = 0.0f;
     build_lut_tables(q_lut, dim, bits_per_dim, &scale, tbl_lo_arr, tbl_hi_arr);
-    /* Edge case: query is collinear with centroid (q_perp == 0). */
+
     const int zero_perp = (scale <= 0.0f);
     if (zero_perp && !has_orth_mu) {
         return 0;
@@ -1626,19 +1616,10 @@ size_t search_topk_u64_i8(
     );
 }
 
-/* ============================================================================
- * v0.3 SOTA Kernels:
- *   1. Pre-transposed 16-vector SIMD FastScan block layout (zero query-time transpose)
- *   2. Rank-r orthogonal subspace + residual RaBitQ (Q14 int16 projections)
- *   3. Hierarchical 2+2 = 4-bit Lloyd-Max bit-plane RaBitQ (zero duplicate bits)
- *   4. Multi-centroid IVF-RaBitQ with NEON min-heap block skipping
- * ============================================================================ */
-
 #define HI_MAX_RANK 32u
 #define HI_Q14_SCALE 16383.0f
 #define HI_INV_Q14_SCALE (1.0f / 16383.0f)
 
-/* Optimal 4-bit (16-level) Lloyd-Max quantizer for N(0, 1) (Lloyd 1982). */
 static const float HI_LLOYD4_THRESH[15] = {
     -2.459242f, -1.903083f, -1.493072f, -1.148772f, -0.839813f, -0.550699f, -0.272674f,
      0.0f,
@@ -1652,7 +1633,6 @@ static const float HI_LLOYD4_LEVELS[16] = {
      1.309694f,  1.676451f,  2.129715f,  2.788768f,
 };
 
-/* Conditional expectation of the nested top-2-bit plane (code >> 2) under N(0, 1). */
 static const float HI_LLOYD4_COARSE[4] = {
     -1.646070f, -0.514689f, 0.514689f, 1.646070f,
 };
@@ -1687,7 +1667,7 @@ int fastscan_pack_blocks(
 }
 
 static inline uint8_t quantize_lloyd4_scalar(float z) {
-    /* Binary search over 15 sorted thresholds. */
+
     uint8_t lo = 0u;
     uint8_t hi = 15u;
     while (lo < hi) {
@@ -1975,7 +1955,7 @@ static void build_lut_tables_levels(
 }
 
 #if HADAMARD_NEON
-/* Zero-transpose pre-packed 16-vector NEON FastScan accumulator. */
+
 static inline void accum_packed16_u32_neon(
     const uint8_t *blk_ptr,
     size_t bytes_per_vec,
@@ -2550,7 +2530,6 @@ size_t rabitq_search_packed_topk(
     return out_k;
 }
 
-/* Min-heap helpers for single-pass block-skipping IVF-RaBitQ search. */
 typedef struct {
     float score;
     int64_t reordered_idx;
@@ -2645,7 +2624,6 @@ size_t rabitq_ivf_search_topk(
         return 0;
     }
 
-    /* Select top `nprobe` clusters by cosine similarity <q_unit, centroids[c]>. */
     size_t probe_lists[256];
     float probe_bq[256];
     size_t probe_got = 0;
@@ -2671,7 +2649,7 @@ size_t rabitq_ivf_search_topk(
             }
         }
     }
-    /* Probe closest centroids first so the min-heap threshold tightens immediately for block skipping. */
+
     for (size_t i = 1u; i < probe_got; i++) {
         size_t kc = probe_lists[i];
         float kb = probe_bq[i];
@@ -2692,7 +2670,6 @@ size_t rabitq_ivf_search_topk(
     const size_t n_nibbles = bytes_per_vec * 2u;
     const float bias = (float)(n_nibbles * 128u);
 
-    /* Cache rotated q_perp per probed cluster when Stage-1.5 / 4-bit rescore needs it. */
     float *q_rot_cache = NULL;
     if (int8_vecs == NULL) {
         q_rot_cache = (float *)HI_MALLOC(probe_got * dim * sizeof(float));

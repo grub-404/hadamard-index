@@ -1,17 +1,3 @@
-"""Reproducible Recall-vs-Latency-vs-Memory Pareto benchmark suite for hadamard-index.
-
-Measures exact Recall@10, Recall@20, Stage-1 Recall@128, Cosine Estimation RMSE,
-Apple Silicon NEON p50/p95 query latency (ms), and memory footprint (bytes/vector)
-against exact float32 brute-force ground truth across:
-  - Distributions: anisotropic (realistic neural embedding cone + power-law spectrum),
-    clustered (64-cluster Gaussian mixture on S^{D-1}), and isotropic.
-  - Matryoshka dimensions: 256-d, 512-d, 768-d.
-  - Scales: 100k and 500k vectors.
-
-Usage:
-  PYTHONPATH=src python3 benchmarks/bench_recall_latency.py --json benchmarks/results.json
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -76,7 +62,7 @@ def make_dataset(
     n_queries: int,
     seed: int,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-    """Generate reproducible unit-norm corpus (N, D) and realistic queries (Q, D)."""
+
     rng = np.random.default_rng(seed)
 
     if kind == "isotropic":
@@ -90,10 +76,6 @@ def make_dataset(
         return corpus, queries
 
     if kind == "anisotropic":
-        # Realistic neural embedding geometry (EmbeddingGemma / BERT / OpenAI):
-        # 1. Shared positive cone mean (||mu|| ~ 0.65),
-        # 2. Power-law singular value decay sigma_k ~ (k + 1)^(-0.55) across coordinate axes,
-        # 3. Top-8 outlier coordinates (Matryoshka/Transformer channel spikes).
         mean_dir = rng.standard_normal(dim).astype(np.float32)
         mean_dir = (mean_dir / np.float32(np.linalg.norm(mean_dir))).astype(np.float32)
         spectrum = (np.arange(1, dim + 1, dtype=np.float32) ** np.float32(-0.55)).astype(np.float32)
@@ -110,7 +92,6 @@ def make_dataset(
         return corpus, queries
 
     if kind == "clustered":
-        # 64 semantic topic clusters on S^{D-1} with shared global drift + anisotropic intra-cluster covariance.
         n_clusters = 64
         global_dir = rng.standard_normal(dim).astype(np.float32)
         global_dir = (global_dir / np.float32(np.linalg.norm(global_dir))).astype(np.float32)
@@ -141,7 +122,7 @@ def exact_ground_truth(
     queries: npt.NDArray[np.float32],
     top_k: int = 20,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
-    """Exact float32 brute-force cosine ground truth via BLAS matmul."""
+
     sims = queries @ corpus.T
     idx_part = np.argpartition(-sims, top_k - 1, axis=1)[:, :top_k]
     rows = np.arange(queries.shape[0])[:, None]
@@ -505,7 +486,6 @@ def bench_scenario(
         hadamard=2,
     )
 
-    # --- v0.3 SOTA Pre-transposed, Rank-8 Subspace, Hierarchical 4-bit Split, and IVF-RaBitQ ---
     eval_packed(
         "1-bit RaBitQ-v3 Packed (orth-cen)",
         b1 + 8,

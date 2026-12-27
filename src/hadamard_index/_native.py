@@ -1,5 +1,3 @@
-"""C99 / ARM64 NEON shared-library loader and ctypes ABI bindings (hardened)."""
-
 from __future__ import annotations
 
 import contextlib
@@ -24,7 +22,7 @@ _LIB_LOCK = threading.Lock()
 
 
 def resolve_rotation_seed(seed: int | None) -> int:
-    """Validate and resolve an optional 64-bit SplitMix64 rotation seed (None/0 -> default)."""
+
     if seed is None:
         return DEFAULT_ROTATION_SEED
     if isinstance(seed, bool) or not isinstance(seed, int):
@@ -38,7 +36,7 @@ def resolve_rotation_seed(seed: int | None) -> int:
 
 @contextlib.contextmanager
 def scoped_native_seed(lib: Any, seed: int | None) -> Iterator[None]:
-    """Temporarily set the native thread-local rotation seed for a single C call."""
+
     resolved = resolve_rotation_seed(seed)
     if resolved == DEFAULT_ROTATION_SEED:
         yield
@@ -72,7 +70,7 @@ def _compiler_spec() -> tuple[str | None, tuple[str, ...]]:
 
 
 def _is_safe_cache_dir(cdir: Path) -> bool:
-    """Verify cache directory is not a symlink and not writable by group/others on POSIX."""
+
     if cdir.is_symlink():
         return False
     if not cdir.exists():
@@ -94,7 +92,7 @@ def _is_safe_cache_dir(cdir: Path) -> bool:
 
 
 def _is_safe_lib_file(path: Path, expected_sha256: str | None = None) -> bool:
-    """Verify compiled shared library is a regular user-owned non-symlink file matching its hash sidecar."""
+
     try:
         st = os.lstat(path)
     except OSError:
@@ -272,7 +270,7 @@ def _bind_abi(lib: Any) -> None:
 
 
 def load_native_lib(cache_dir: Path | None = None) -> Any | None:
-    """Compile (on first use) and safely load the native C99/NEON fastscan shared library."""
+
     raw_dir = cache_dir or _default_cache_dir()
     if raw_dir.is_symlink():
         return None
@@ -362,5 +360,5 @@ def load_native_lib(cache_dir: Path | None = None) -> Any | None:
 
 
 def native_scan_available(cache_dir: Path | None = None) -> bool:
-    """Return True if the C99/NEON fastscan library is compiled and loadable."""
+
     return load_native_lib(cache_dir) is not None

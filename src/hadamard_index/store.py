@@ -1,5 +1,3 @@
-"""Zero-copy mmap Matryoshka Hadamard 1-bit/2-bit RaBitQ + int8 + external-content SQLite FTS5 store (hardened)."""
-
 from __future__ import annotations
 
 import contextlib
@@ -43,7 +41,7 @@ def _reject_symlink(path: Path) -> None:
 
 
 def _read_bytes_nofollow(path: Path) -> bytes:
-    """Atomically open and read a regular file without following symlinks (prevents TOCTOU)."""
+
     _reject_symlink(path)
     fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
     try:
@@ -59,7 +57,7 @@ def _read_bytes_nofollow(path: Path) -> bytes:
 
 
 def _append_bytes_nofollow(path: Path, data: bytes) -> None:
-    """Atomically open (O_NOFOLLOW) and append bytes to a regular file (prevents TOCTOU)."""
+
     _reject_symlink(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o600)
     try:
@@ -75,7 +73,7 @@ def _append_bytes_nofollow(path: Path, data: bytes) -> None:
 
 
 def _truncate_nofollow(path: Path, size: int) -> None:
-    """Atomically truncate an existing regular file without following symlinks."""
+
     if path.is_symlink() or not path.exists():
         return
     fd = os.open(path, os.O_WRONLY | _O_NOFOLLOW)
@@ -104,8 +102,6 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 class HadamardStore:
-    """Compact multi-dim (128..1024-d) RaBitQ + int8 + FTS5 hybrid vector store with atomic append & <1 ms reload."""
-
     def __init__(
         self,
         root: Path | str,

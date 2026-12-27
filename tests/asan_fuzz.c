@@ -1,10 +1,3 @@
-/* ASan + UBSan adversarial security & memory-safety harness for _fastscan.c.
- *
- * Build & run:
- *   cc -O1 -g -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
- *      tests/asan_fuzz.c src/hadamard_index/_fastscan.c -Iinclude -o /tmp/hadamard_asan_fuzz -lm
- *   /tmp/hadamard_asan_fuzz
- */
 #include <assert.h>
 #include <float.h>
 #include <limits.h>
@@ -73,7 +66,7 @@ static void test_null_and_overflow_guards(void) {
     assert(rabitq_search_topk(dummy, NULL, NULL, NULL, NULL, NULL, SIZE_MAX, 256, 1, q, NULL, -1, 0, 0, 2, 4, 4, out_idx, out_sc, NULL) == 0);
     assert(rabitq_search_packed_topk(dummy, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, SIZE_MAX, 256, 1, q, NULL, NULL, 0, -1, 0, 0, 2, 4, 4, out_idx, out_sc, NULL) == 0);
     assert(hamming_topk_u64(dummy, NULL, SIZE_MAX, dummy, -1, 4, out_idx, out_d, NULL) == 0);
-    /* Out-of-range filter modes must return 0 without uint8 truncation wraparound. */
+
     assert(hamming_topk_u64(dummy, dummy, 1, dummy, 256, 4, out_idx, out_d, NULL) == 0);
     assert(hamming_topk_u64(dummy, dummy, 1, dummy, -99, 4, out_idx, out_d, NULL) == 0);
     assert(rabitq_search_topk(dummy, NULL, NULL, NULL, dummy, NULL, 1, 256, 1, q, NULL, 256, 0, 0, 2, 4, 4, out_idx, out_sc, NULL) == 0);
@@ -110,7 +103,6 @@ static void test_nan_inf_and_edge_sizes(void) {
             int64_t out_idx[16];
             float out_sc[16];
 
-            /* Adversarial NaN/Inf/FLT_MAX vectors and centroid during encoding. */
             fill_adversarial_floats(vecs, n * dim);
             fill_adversarial_floats(centroid, dim);
             for (size_t j = 0; j < 8u * dim; j++) basis[j] = next_unit_f32() * 0.05f;
@@ -127,18 +119,15 @@ static void test_nan_inf_and_edge_sizes(void) {
             assert(fastscan_pack_blocks(codes1, n, bpv1, packed1) == 0);
             assert(fastscan_pack_blocks(codes2, n, bpv2, packed2) == 0);
 
-            /* Poison basis with NaN -> must cleanly fail (-1). */
             basis[0] = NAN;
             assert(rabitq_encode_subspace(vecs, n, dim, 1, basis, 8u, 2, codes1, fac, sq14) == -1);
             assert(rabitq_encode_4bit_split(vecs, n, dim, NULL, basis, 8u, 2, codes2, lo2, fac, fac2, pm, sq14) == -1);
             basis[0] = 0.01f;
 
-            /* Now poison stored factors/proj_mu with NaN/Inf/huge floats (simulating tampered mmap). */
             fill_adversarial_floats(fac, n);
             fill_adversarial_floats(fac2, n);
             fill_adversarial_floats(pm, n);
 
-            /* Valid query against poisoned stored metadata must NEVER crash or emit NaN scores. */
             float q_valid[1024];
             float q_bad[1024];
             for (size_t j = 0; j < dim; j++) q_valid[j] = next_unit_f32();
@@ -153,11 +142,9 @@ static void test_nan_inf_and_edge_sizes(void) {
             size_t got3 = rabitq_search_packed_topk(packed2, fac, pm, sq14, lo2, fac2, NULL, fc, yrs, n, dim, 4, q_valid, NULL, basis, 8u, -3, 2018, 2026, 2, 16, 10, out_idx, out_sc, NULL);
             for (size_t k = 0; k < got3; k++) assert(isfinite(out_sc[k]));
 
-            /* NaN/Inf query must return 0 cleanly. */
             assert(rabitq_search_topk(codes1, fac, pm, i8, NULL, NULL, n, dim, 1, q_bad, centroid, -1, 0, 0, 2, 16, 10, out_idx, out_sc, NULL) == 0);
             assert(rabitq_search_packed_topk(packed1, fac, pm, NULL, NULL, NULL, i8, NULL, NULL, n, dim, 1, q_bad, centroid, NULL, 0, -1, 0, 0, 2, 16, 10, out_idx, out_sc, NULL) == 0);
 
-            /* IVF search with poisoned factors, proj_mu, and centroids. */
             uint64_t loff[3] = {0u, (uint64_t)(n / 2u), (uint64_t)n};
             size_t b0 = ((size_t)loff[1] + 15u) / 16u;
             size_t b1 = ((size_t)(loff[2] - loff[1]) + 15u) / 16u;
@@ -166,7 +153,7 @@ static void test_nan_inf_and_edge_sizes(void) {
             float *ivf_c = (float *)calloc(2u * dim, sizeof(float));
             int64_t *oids = (int64_t *)calloc(n, sizeof(int64_t));
             for (size_t j = 0; j < dim; j++) ivf_c[j] = next_unit_f32();
-            fill_adversarial_floats(ivf_c + dim, dim); /* Second centroid poisoned with NaN/Inf. */
+            fill_adversarial_floats(ivf_c + dim, dim);
             for (size_t i = 0; i < n; i++) oids[i] = (int64_t)(n - 1u - i);
 
             size_t got_ivf = rabitq_ivf_search_topk(

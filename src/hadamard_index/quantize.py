@@ -1,5 +1,3 @@
-"""Orthogonal Hadamard rotations, 1-bit/2-bit Lloyd-Max RaBitQ encoders, int8 quantization, and subspace projection."""
-
 from __future__ import annotations
 
 import math
@@ -20,11 +18,9 @@ HADAMARD_ROTATION_TAG = "fwht_d_v1"
 HADAMARD_ROTATION_V2_TAG = "fwht_d2_v2"
 SUPPORTED_DIMS: tuple[int, ...] = (128, 256, 512, 768, 1024)
 
-# Optimal 2-bit (4-level) Lloyd-Max quantizer for N(0, 1) (Lloyd, IEEE TIT 1982).
 LLOYD2_THRESH = np.array([-0.98159883, 0.0, 0.98159883], dtype=np.float32)
 LLOYD2_LEVELS = np.array([-1.51041761, -0.45278004, 0.45278004, 1.51041761], dtype=np.float32)
 
-# Optimal 4-bit (16-level) Lloyd-Max quantizer for N(0, 1) + nested top-2-bit coarse centroids.
 LLOYD4_THRESH = np.array(
     [
         -2.459242,
@@ -75,16 +71,12 @@ _PERM_CACHE: dict[int, npt.NDArray[np.int64]] = {}
 
 
 class RaBitQEncoded(NamedTuple):
-    """Encoded RaBitQ representation: quantized codes, unbiased rescaling factors, optional centroid projections."""
-
     codes: npt.NDArray[np.uint8]
     factors: npt.NDArray[np.float32]
     proj_mu: npt.NDArray[np.float32] | None
 
 
 class RaBitQSubspaceEncoded(NamedTuple):
-    """Rank-r orthogonal subspace + residual RaBitQ representation (pre-transposed FastScan blocks + Q14 projections)."""
-
     packed_codes: npt.NDArray[np.uint8]
     factors: npt.NDArray[np.float32]
     subspace_q14: npt.NDArray[np.int16]
@@ -93,8 +85,6 @@ class RaBitQSubspaceEncoded(NamedTuple):
 
 
 class RaBitQ4BitSplitEncoded(NamedTuple):
-    """Hierarchical 2+2 = 4-bit Lloyd-Max bit-plane RaBitQ (zero duplicate bits)."""
-
     packed_hi2: npt.NDArray[np.uint8]
     lo2_codes: npt.NDArray[np.uint8]
     f_coarse: npt.NDArray[np.float32]
@@ -157,7 +147,7 @@ def _normalize_and_decompose(
     arr: npt.NDArray[np.float32],
     centroid: npt.NDArray[np.float32] | None,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], npt.NDArray[np.float32] | None]:
-    """Unit-normalize rows and optionally apply orthogonal centroid decomposition x = a*u + r."""
+
     n = int(arr.shape[0])
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
     valid = norms[:, 0] > 1e-8
@@ -180,15 +170,7 @@ def hadamard_rotate(
     rounds: int = 1,
     seed: int | None = None,
 ) -> npt.NDArray[np.float32]:
-    """Apply exact orthogonal Hadamard rotation to rows of shape (..., D), D in {128, 256, 512, 768, 1024}.
 
-    - rounds=0: identity copy.
-    - rounds=1 (fwht_d_v1): single-round H_D * D_1 * x.
-    - rounds=2 (fwht_d2_v2): two-round H_D * D_2 * Pi * H_D * D_1 * x with coprime permutation
-      Pi(j) = (17*j + 5) mod D, breaking Kronecker-block aliasing on anisotropic/Matryoshka vectors.
-    - D=768 (rounds>=1): exact 2-stage block-FWHT256 + Householder H_3 cross-block reflection.
-    - seed: optional 64-bit SplitMix64 seed (None/0 uses DEFAULT_ROTATION_SEED).
-    """
     arr = np.asarray(mat, dtype=np.float32)
     orig_ndim = arr.ndim
     dim = int(arr.shape[-1])
@@ -215,7 +197,7 @@ def hadamard_rotate(
 
 
 def fwht256_rotate(mat: npt.NDArray[np.float32], *, seed: int | None = None) -> npt.NDArray[np.float32]:
-    """Apply normalized 256-point H * D * x transform (fwht_d_v1) to rows of shape (..., 256)."""
+
     arr = np.asarray(mat, dtype=np.float32)
     if arr.shape[-1] != 256:
         raise ValueError(f"fwht256_rotate requires last axis 256, got {arr.shape[-1]}")
@@ -228,7 +210,7 @@ def pack_bits_256(
     hadamard: bool = True,
     seed: int | None = None,
 ) -> npt.NDArray[np.uint16]:
-    """Pack sign bits of (N, 256) float32 vectors into little-endian uint16[N, 16] (32 bytes/vec)."""
+
     src = fwht256_rotate(mat, seed=seed) if hadamard else np.asarray(mat, dtype=np.float32)
     return np.packbits((src > 0.0).astype(np.uint8), axis=1, bitorder="little").view(np.uint16)
 
@@ -242,7 +224,7 @@ def encode_rabitq_1bit(
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQEncoded:
-    """Encode (N, D) vectors into 1-bit RaBitQ codes, unbiased factors, and optional orthogonal centroid projections."""
+
     arr = np.ascontiguousarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -296,7 +278,7 @@ def encode_rabitq_2bit(
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQEncoded:
-    """Encode (N, D) vectors into 2-bit Lloyd-Max RaBitQ codes, unbiased factors, and optional centroid projections."""
+
     arr = np.ascontiguousarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -358,7 +340,7 @@ def quantize_int8(
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> tuple[npt.NDArray[np.int8], npt.NDArray[np.float32]]:
-    """Symmetric per-row int8 quantization of (N, D) float32 vectors (D bytes/vec + 4B scale)."""
+
     arr = np.ascontiguousarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -382,7 +364,7 @@ def quantize_int8(
 
 
 def quantize_int8_256(mat: npt.NDArray[np.float32]) -> tuple[npt.NDArray[np.int8], npt.NDArray[np.float32]]:
-    """Symmetric per-row int8 quantization of (N, 256) float32 vectors (256 bytes/vec + 4B scale)."""
+
     return quantize_int8(np.asarray(mat, dtype=np.float32).reshape(-1, 256), use_native=False)
 
 
@@ -392,7 +374,7 @@ def fit_nuisance_subspace(
     rank: int = 8,
     center: bool = False,
 ) -> npt.NDArray[np.float32]:
-    """Fit an orthonormal rank-r nuisance/domain basis U of shape (r, D) via SVD."""
+
     arr = np.asarray(vectors, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0:
         raise ValueError("vectors must be a non-empty 2D array of shape (N, D)")
@@ -410,7 +392,7 @@ def orthogonal_project(
     alpha: float = 0.7,
     orthonormalize: bool = False,
 ) -> npt.NDArray[np.float32]:
-    """Project a query vector orthogonal to a nuisance/domain subspace U of shape (r, D)."""
+
     q = np.asarray(q_vec, dtype=np.float32)
     u = np.asarray(basis, dtype=np.float32)
     if u.ndim == 1:
@@ -432,7 +414,7 @@ def fit_principal_subspace(
     max_samples: int = 16_384,
     seed: int = 0,
 ) -> npt.NDArray[np.float32]:
-    """Fit an orthonormal rank-r principal subspace U of shape (r, D) via SVD on a corpus sample."""
+
     arr = np.asarray(vectors, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0:
         raise ValueError("vectors must be a non-empty 2D array of shape (N, D)")
@@ -457,7 +439,7 @@ def fastscan_pack_blocks(
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> npt.NDArray[np.uint8]:
-    """Pre-transpose row-major codes (N, B) into 16-vector SIMD FastScan blocks (ceil(N/16), B, 16)."""
+
     arr = np.ascontiguousarray(codes, dtype=np.uint8)
     if arr.ndim != 2:
         raise ValueError(f"codes must be 2D (N, bytes_per_vec), got shape {arr.shape}")
@@ -486,7 +468,7 @@ def encode_rabitq_subspace(
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQSubspaceEncoded:
-    """Encode (N, D) vectors using rank-r orthogonal subspace U + pre-transposed residual RaBitQ."""
+
     arr = np.ascontiguousarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -582,7 +564,7 @@ def encode_rabitq_4bit_split(
     use_native: bool = True,
     cache_dir: Path | None = None,
 ) -> RaBitQ4BitSplitEncoded:
-    """Encode (N, D) vectors into hierarchical 2+2 = 4-bit Lloyd-Max bit-plane RaBitQ (zero duplicate bits)."""
+
     arr = np.ascontiguousarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[None, :]

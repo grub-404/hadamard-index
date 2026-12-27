@@ -1,5 +1,3 @@
-"""Multi-centroid IVF-RaBitQ index with local orthogonal cluster decomposition & pre-transposed NEON FastScan."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -33,7 +31,7 @@ def fit_spherical_kmeans(
     max_train: int = 65_536,
     seed: int = 42,
 ) -> npt.NDArray[np.float32]:
-    """Fit unit-norm spherical k-means centroids (n_lists, D) with k-means++ initialization."""
+
     arr = np.asarray(vectors, dtype=np.float32)
     n, dim = int(arr.shape[0]), int(arr.shape[1])
     k = min(max(1, n_lists), n)
@@ -48,7 +46,6 @@ def fit_spherical_kmeans(
     train_u = (train / norms).astype(np.float32)
     m = int(train_u.shape[0])
 
-    # Spherical k-means++ seeding (fast batched cosine distance sampling).
     centroids = np.empty((k, dim), dtype=np.float32)
     first = int(rng.integers(0, m))
     centroids[0] = train_u[first]
@@ -65,7 +62,6 @@ def fit_spherical_kmeans(
         sim_c = (train_u @ centroids[c]).astype(np.float32)
         best_sim = np.maximum(best_sim, sim_c)
 
-    # Lloyd spherical k-means iterations.
     for _ in range(n_iter):
         sims = train_u @ centroids.T
         labels = np.argmax(sims, axis=1)
@@ -84,8 +80,6 @@ def fit_spherical_kmeans(
 
 @dataclass
 class IVFRaBitQIndex:
-    """In-memory multi-centroid IVF-RaBitQ index with pre-transposed 16-vector NEON FastScan lists."""
-
     centroids: npt.NDArray[np.float32]
     list_offsets: npt.NDArray[np.uint64]
     list_packed_byte_offsets: npt.NDArray[np.uint64]
@@ -116,7 +110,7 @@ class IVFRaBitQIndex:
         seed: int = 42,
         cache_dir: Path | None = None,
     ) -> IVFRaBitQIndex:
-        """Build an IVF-RaBitQ index with local cluster centroid orthogonal decomposition."""
+
         arr = np.ascontiguousarray(vectors, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] == 0:
             raise ValueError("vectors must be a non-empty 2D float32 array")
@@ -135,7 +129,6 @@ class IVFRaBitQIndex:
         centroids = fit_spherical_kmeans(unit, n_lists=n_lists, n_iter=n_iter, seed=seed)
         k = int(centroids.shape[0])
 
-        # Assign every vector to its nearest spherical centroid in chunks (low peak RAM).
         labels = np.empty(n, dtype=np.int32)
         chunk = 32_768
         for s in range(0, n, chunk):
@@ -239,7 +232,7 @@ class IVFRaBitQIndex:
         cand_k: int = 128,
         cache_dir: Path | None = None,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
-        """Query top `nprobe` IVF lists with pre-transposed NEON FastScan and min-heap block skipping."""
+
         if out_k <= 0 or nprobe <= 0 or cand_k <= 0 or self.n == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
         q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)

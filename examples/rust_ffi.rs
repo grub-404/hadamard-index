@@ -1,12 +1,3 @@
-//! Minimal zero-dependency Rust FFI example for libhadamard_index.
-//!
-//! Build the C99 ARM64 NEON shared library first:
-//!   make lib
-//!
-//! Compile and run (macOS):
-//!   rustc -O examples/rust_ffi.rs -L . -l hadamard_index -C link-arg=-Wl,-rpath,. -o /tmp/hadamard_rust_demo
-//!   /tmp/hadamard_rust_demo
-
 use std::os::raw::c_int;
 use std::ptr;
 use std::time::Instant;
