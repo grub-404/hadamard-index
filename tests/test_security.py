@@ -119,6 +119,13 @@ def test_store_rejects_symlinks_inside_index_dir(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="symlink"):
         HadamardStore(idx_dir)
 
+    # SQLite WAL sidecar symlink must also be refused.
+    wal_dir = tmp_path / "sym_wal"
+    wal_dir.mkdir()
+    (wal_dir / "docs.sqlite-wal").symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        HadamardStore(wal_dir)
+
 
 def test_store_sqlite_hardening_large_batch_dupes_and_fts_injection(tmp_path: Path) -> None:
     rng = np.random.default_rng(99)
@@ -132,20 +139,27 @@ def test_store_sqlite_hardening_large_batch_dupes_and_fts_injection(tmp_path: Pa
 
     store = HadamardStore(tmp_path / "hardened_store", dim=256)
     try:
-        # Verify PRAGMA trusted_schema = OFF.
+        # Verify PRAGMA trusted_schema = OFF and PRAGMA cell_size_check = ON.
         ts = store.conn.execute("PRAGMA trusted_schema").fetchone()
         assert ts is not None and int(ts[0]) == 0
+        cs = store.conn.execute("PRAGMA cell_size_check").fetchone()
+        assert cs is not None and int(cs[0]) == 1
+
+        # Reject object-dtype arrays cleanly.
+        with pytest.raises(TypeError, match="object"):
+            store.add(["obj:0"], np.array([None] * 256, dtype=object))
 
         added = store.add(ids, vecs, titles=titles)
         assert added == n - 1  # In-batch duplicate deduplicated cleanly.
 
-        # Adversarial FTS5 / SQL injection payloads must never crash or alter DB state.
+        # Adversarial FTS5 / SQL injection and oversized 100 KB DoS payloads must never crash or alter DB state.
         for payload in (
             "' OR 1=1 --",
             '"; DROP TABLE docs; --',
             "title:* NEAR(entry 1)",
             '"""',
             "hello\x00world",
+            "entry " * 20_000,
             "   ",
         ):
             hits = store.search(vecs[0], top_k=5, query_text=payload, fusion="rrf")

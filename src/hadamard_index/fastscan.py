@@ -98,6 +98,8 @@ def _c_ptr(
 ) -> tuple[npt.NDArray[Any] | None, int]:
     if arr is None:
         return None, 0
+    if getattr(arr, "dtype", None) == object:
+        raise TypeError(f"{name} must be a numeric array, not dtype=object")
     c_arr = np.ascontiguousarray(arr, dtype=dtype)
     if shape is not None:
         if c_arr.size != int(math.prod(shape)):

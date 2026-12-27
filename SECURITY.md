@@ -23,15 +23,15 @@
 ### 3. Python-to-C FFI Boundary Validation ([`fastscan.py`](src/hadamard_index/fastscan.py), [`ivf.py`](src/hadamard_index/ivf.py))
 - Every optional and required buffer (`codes`, `packed_codes`, `factors`, `proj_mu`, `subspace_q14`, `lo2_codes`, `f_fine`, `int8_vecs`, `centroid`, `basis_u`, `filter_codes`, `years`, `q_vec`) is explicitly checked for exact shape / minimum element count and finite query values before passing raw `.ctypes.data` pointers to C.
 
-### 4. Storage, Symlink, and SQLite FTS5 Hardening ([`store.py`](src/hadamard_index/store.py))
-- **No symlink traversal:** `HadamardStore` rejects symlinks on the index root and every metadata, vector, and SQLite file before reading, writing, mapping, or truncating during rollback.
+### 4. Storage, TOCTOU Symlink, and SQLite FTS5 Hardening ([`store.py`](src/hadamard_index/store.py))
+- **TOCTOU-proof `O_NOFOLLOW` file access:** `HadamardStore` rejects symlinks on the index root, vector/metadata files, and SQLite WAL/SHM/journal sidecars (`docs.sqlite-wal`, `docs.sqlite-shm`, `docs.sqlite-journal`), and performs reads, appends, and rollback truncations through `os.open(..., os.O_NOFOLLOW)` + `fstat` regular-file verification + `os.ftruncate`.
 - **Metadata validation & atomic writes:** `meta.json` and `centroid.bin` are written atomically (`mkstemp` + `fsync` + `os.replace`) and strictly re-validated after load (`dim in SUPPORTED_DIMS`, `bits_per_dim in (1, 2)`, known rotation tag, unsigned 64-bit `rotation_seed`, finite centroid).
-- **SQLite hardening:** Connections enforce `PRAGMA trusted_schema = OFF`, parameterize all queries, chunk `IN (...)` clauses to `<= 500` items (avoiding `SQLITE_MAX_VARIABLE_NUMBER` DoS), deduplicate in-batch `doc_ids`, validate integer ranges (`uint8` codes, `int16` years) and finite vectors, and quote sanitized alphanumeric tokens for FTS5 `MATCH`.
+- **SQLite & input hardening:** Connections enforce `PRAGMA trusted_schema = OFF` and `PRAGMA cell_size_check = ON`, parameterize all queries, chunk `IN (...)` clauses to `<= 500` items (avoiding `SQLITE_MAX_VARIABLE_NUMBER` DoS), deduplicate in-batch `doc_ids`, cap `query_text` to 4096 chars before FTS tokenization, reject `dtype=object` arrays, validate integer ranges (`uint8` codes, `int16` years) and finite vectors, and quote sanitized alphanumeric tokens for FTS5 `MATCH`.
 
 ### 5. Public Repository & CI Supply-Chain Controls
-- **Least-privilege CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) sets `permissions: contents: read`, `persist-credentials: false`, and `timeout-minutes: 15`, and runs ASan + UBSan on both `macos-latest` (ARM64 NEON) and `ubuntu-latest` (x86_64 scalar).
-- **Automated dependency monitoring:** [`.github/dependabot.yml`](.github/dependabot.yml) monitors GitHub Actions and Python dependencies weekly.
-- **Minimal attack surface:** Only `numpy` is required at runtime; zero dynamic `eval`/`pickle`/network calls exist anywhere in the package.
+- **SHA-pinned least-privilege CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) pins every third-party GitHub Action to an immutable 40-character commit SHA, sets `permissions: contents: read`, `persist-credentials: false`, and `timeout-minutes: 15`, and runs ASan + UBSan on both `macos-latest` (ARM64 NEON) and `ubuntu-latest` (x86_64 scalar).
+- **Automated SAST & dependency monitoring:** [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) runs GitHub CodeQL (`security-extended`) for both C/C++ and Python, and [`.github/dependabot.yml`](.github/dependabot.yml) monitors GitHub Actions and Python dependencies weekly.
+- **Minimal attack surface:** The C99 library has **zero external dependencies** (pure C99 + `libc`/`libm`); the Python package depends only on `numpy` at runtime, with zero `eval`/`pickle`/network calls anywhere.
 
 ---
 
@@ -48,6 +48,8 @@ Every CI push executes:
 2. **Adversarial Python security test suite** ([`tests/test_security.py`](tests/test_security.py)) covering planted `.dylib` hijack attempts, symlink/permission attacks, tampered `meta.json`, FTS5/SQL injection payloads, FFI undersized-buffer rejection, and poisoned `mmap` metadata.
 
 ### Verified Security References
+- Ladisa et al., *SoK: Taxonomy of Attacks on Open-Source Software Supply Chains*, IEEE S&P 2023 ([doi:10.1109/sp46215.2023.10179304](https://doi.org/10.1109/sp46215.2023.10179304)) — open-source dependency, build pipeline, and CI supply-chain attack taxonomy motivating dependency minimization and SHA-pinned workflows.
+- Cowan et al., *StackGuard: Automatic Adaptive Detection and Prevention of Buffer-Overflow Attacks* ([OpenAlex W1655226010](https://openalex.org/W1655226010)) — runtime stack canary defense (`-fstack-protector-strong`).
 - Song et al., *SoK: Sanitizing for Security*, IEEE S&P 2019 ([doi:10.1109/sp.2019.00010](https://doi.org/10.1109/sp.2019.00010)) — systematic sanitizer coverage of spatial, temporal, and undefined-behavior memory errors in C/C++.
 - Duck & Yap, *EffectiveSan: Type and Memory Error Detection Using Dynamically Typed C/C++*, ACM PLDI 2018 ([doi:10.1145/3192366.3192388](https://doi.org/10.1145/3192366.3192388)) — runtime bounds and type-confusion error classes in C.
 - Kostya Serebryany et al., *GWP-ASan: Sampling-Based Detection of Memory-Safety Bugs in Production*, ICSE 2024 ([doi:10.1145/3639477.3640328](https://doi.org/10.1145/3639477.3640328)) — guard-page heap buffer overflow and use-after-free detection.

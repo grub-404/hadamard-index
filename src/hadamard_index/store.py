@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 from collections.abc import Sequence
@@ -32,11 +33,58 @@ from hadamard_index.quantize import (
 
 _FTS_TOK_RE = re.compile(r"[A-Za-z0-9]{2,}")
 _SQL_CHUNK = 500
+_MAX_QUERY_TEXT_CHARS = 4096
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _reject_symlink(path: Path) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink path in index store: {path}")
+
+
+def _read_bytes_nofollow(path: Path) -> bytes:
+    """Atomically open and read a regular file without following symlinks (prevents TOCTOU)."""
+    _reject_symlink(path)
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file in index store: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _append_bytes_nofollow(path: Path, data: bytes) -> None:
+    """Atomically open (O_NOFOLLOW) and append bytes to a regular file (prevents TOCTOU)."""
+    _reject_symlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file in index store: {path}")
+        with os.fdopen(fd, "ab") as fh:
+            fd = -1
+            fh.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _truncate_nofollow(path: Path, size: int) -> None:
+    """Atomically truncate an existing regular file without following symlinks."""
+    if path.is_symlink() or not path.exists():
+        return
+    fd = os.open(path, os.O_WRONLY | _O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):
+            os.ftruncate(fd, size)
+    finally:
+        os.close(fd)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -98,6 +146,9 @@ class HadamardStore:
             self.proj_mu_path,
             self.centroid_path,
             self.db_path,
+            self.root / "docs.sqlite-wal",
+            self.root / "docs.sqlite-shm",
+            self.root / "docs.sqlite-journal",
         ):
             _reject_symlink(p)
 
@@ -111,7 +162,7 @@ class HadamardStore:
         self.centroid: npt.NDArray[np.float32] | None = None
 
         if self.meta_path.is_file():
-            raw_meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            raw_meta = json.loads(_read_bytes_nofollow(self.meta_path).decode("utf-8"))
             if not isinstance(raw_meta, dict):
                 raise ValueError("Invalid meta.json: expected JSON object")
             loaded_dim = int(raw_meta.get("dim", dim))
@@ -155,7 +206,7 @@ class HadamardStore:
             self.centroid = c_arr
             _atomic_write_bytes(self.centroid_path, c_arr.tobytes())
         elif self.centroid_path.is_file() and self.centroid_path.stat().st_size == self.dim * 4:
-            loaded_c = np.frombuffer(self.centroid_path.read_bytes(), dtype=np.float32).copy()
+            loaded_c = np.frombuffer(_read_bytes_nofollow(self.centroid_path), dtype=np.float32).copy()
             if not bool(np.all(np.isfinite(loaded_c))):
                 raise ValueError("Corrupted centroid.bin: non-finite float32 values")
             self.centroid = loaded_c
@@ -173,6 +224,7 @@ class HadamardStore:
 
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.execute("PRAGMA trusted_schema = OFF")
+        self.conn.execute("PRAGMA cell_size_check = ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute(
@@ -315,6 +367,8 @@ class HadamardStore:
         m = len(doc_ids)
         if m == 0:
             return 0
+        if getattr(vectors, "dtype", None) == object:
+            raise TypeError("vectors must be a numeric array, not dtype=object")
         vecs = np.asarray(vectors, dtype=np.float32)
         if vecs.size != m * self.dim:
             raise ValueError(f"vectors size {vecs.size} != len(doc_ids) * dim ({m * self.dim})")
@@ -413,21 +467,15 @@ class HadamardStore:
                 for j, i in enumerate(keep_idx)
             ]
             try:
-                with self.bits_path.open("ab") as fb:
-                    fb.write(enc.codes.tobytes())
+                _append_bytes_nofollow(self.bits_path, enc.codes.tobytes())
                 if self.rabitq:
-                    with self.factors_path.open("ab") as ff:
-                        ff.write(enc.factors.tobytes())
+                    _append_bytes_nofollow(self.factors_path, enc.factors.tobytes())
                     if enc.proj_mu is not None:
-                        with self.proj_mu_path.open("ab") as fp:
-                            fp.write(enc.proj_mu.tobytes())
+                        _append_bytes_nofollow(self.proj_mu_path, enc.proj_mu.tobytes())
                 if self.store_int8 and new_i8 is not None:
-                    with self.int8_path.open("ab") as fi:
-                        fi.write(new_i8.tobytes())
-                with self.codes_path.open("ab") as fc:
-                    fc.write(new_codes.tobytes())
-                with self.years_path.open("ab") as fy:
-                    fy.write(new_years.tobytes())
+                    _append_bytes_nofollow(self.int8_path, new_i8.tobytes())
+                _append_bytes_nofollow(self.codes_path, new_codes.tobytes())
+                _append_bytes_nofollow(self.years_path, new_years.tobytes())
                 self.conn.executemany("INSERT INTO docs VALUES (?,?,?,?,?,?,?)", rows)
                 self.conn.executemany(
                     "INSERT INTO docs_fts(rowid, title, body) VALUES (?,?,?)",
@@ -446,9 +494,8 @@ class HadamardStore:
                     (self.codes_path, orig_codes),
                     (self.years_path, orig_years),
                 ):
-                    if p.is_file() and not p.is_symlink():
-                        with contextlib.suppress(OSError):
-                            os.truncate(p, sz)
+                    with contextlib.suppress(OSError, ValueError):
+                        _truncate_nofollow(p, sz)
                 raise
         self.reload_tail()
         return len(rows)
@@ -522,6 +569,8 @@ class HadamardStore:
         max_year: int = 0,
         cand_k: int = 256,
     ) -> list[dict[str, Any]]:
+        if getattr(q_vec, "dtype", None) == object:
+            raise TypeError("q_vec must be a numeric array, not dtype=object")
         q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
         if q_arr.size < self.dim:
             raise ValueError(f"q_vec length {q_arr.size} < dim {self.dim}")
@@ -557,8 +606,9 @@ class HadamardStore:
             fts_rank: dict[int, int] = {}
             fts_boost: dict[int, float] = {}
 
-            if query_text.strip() and (fusion == "rrf" or fts_weight > 0.0):
-                toks = list(dict.fromkeys(_FTS_TOK_RE.findall(query_text.lower())))[:8]
+            bounded_text = query_text[:_MAX_QUERY_TEXT_CHARS]
+            if bounded_text.strip() and (fusion == "rrf" or fts_weight > 0.0):
+                toks = list(dict.fromkeys(_FTS_TOK_RE.findall(bounded_text.lower())))[:8]
                 if toks:
                     fts_q = " OR ".join(f'"{t}"' for t in toks)
                     with contextlib.suppress(sqlite3.OperationalError):

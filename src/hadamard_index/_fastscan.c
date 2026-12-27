@@ -1723,7 +1723,6 @@ int rabitq_encode_subspace(
     float unit[HI_MAX_DIM];
     float res[HI_MAX_DIM];
     float rot[HI_MAX_DIM];
-    float coeffs[HI_MAX_RANK];
 
     for (size_t i = 0; i < n; i++) {
         uint8_t *dst = out_codes + i * bytes_per_vec;
@@ -1744,7 +1743,6 @@ int rabitq_encode_subspace(
             for (size_t j = 0; j < dim; j++) {
                 a += unit[j] * uk[j];
             }
-            coeffs[k] = a;
             float clamped = !HI_ISFINITE(a) ? 0.0f : (a < -1.0f ? -1.0f : (a > 1.0f ? 1.0f : a));
             int q14 = HI_LRINTF(clamped * HI_Q14_SCALE);
             if (q14 < -16383) q14 = -16383;
@@ -1754,7 +1752,6 @@ int rabitq_encode_subspace(
                 res[j] -= a * uk[j];
             }
         }
-        (void)coeffs;
 
         float rho_sq = 0.0f;
         for (size_t j = 0; j < dim; j++) {
@@ -2159,7 +2156,9 @@ size_t rabitq_search_packed_topk(
     int has_orth_mu = 0;
     float b_q = 0.0f;
     float bq_sub[HI_MAX_RANK];
+#if HADAMARD_NEON
     float bq_sub_q[HI_MAX_RANK];
+#endif
     float q_perp[HI_MAX_DIM];
     const float *q_for_rot = q_unit;
 
@@ -2173,7 +2172,9 @@ size_t rabitq_search_packed_topk(
             float bk = 0.0f;
             for (size_t j = 0; j < dim; j++) bk += q_unit[j] * uk[j];
             bq_sub[k] = bk * HI_INV_Q14_SCALE;
+#if HADAMARD_NEON
             bq_sub_q[k] = bk * HI_INV_Q14_SCALE * 4096.0f;
+#endif
             for (size_t j = 0; j < dim; j++) q_perp[j] -= bk * uk[j];
         }
         q_for_rot = q_perp;
