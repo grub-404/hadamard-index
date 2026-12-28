@@ -1,6 +1,6 @@
 # Mathematical Foundations & Empirical Pareto Analysis of `hadamard-index`
 
-This document presents the mathematical foundations, ARM64 NEON systems architecture, and reproducible Recall-vs-Latency-vs-Memory Pareto benchmarks for `hadamard-index` (`v0.3`).
+This document presents the mathematical foundations, cross-ISA 16-byte SIMD systems architecture (ARM64 NEON, WebAssembly SIMD128, x86_64 SSSE3), and reproducible Recall-vs-Latency-vs-Memory Pareto benchmarks for `hadamard-index` (`v0.5`).
 
 ---
 
@@ -156,6 +156,18 @@ Partitioning large corpora with spherical k-means into $K$ inverted lists (KDD 2
 
 At query time, `rabitq_ivf_search_topk` sorts the `nprobe` selected clusters in **descending order of $\langle q, \hat{\mu}_c \rangle$** so the `cand_k` min-heap fills immediately with high true scores from the closest cluster. For every subsequent 16-vector pre-packed block, NEON computes `float blk_max = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(s0, s1), vmaxnmq_f32(s2, s3)))` and skips all 16 scalar heap checks whenever `blk_max <= heap_thresh` (cf. hardware-accelerated pruning in VLDB 2025), achieving **`0.364 ms`** (`256-d`) and **`0.571 ms`** (`512-d`) on 99k real OpenAI DBpedia embeddings (`IVF-128, p=24, 1-bit + int8`).
 
+### 4.4 Cross-ISA 16-Byte SIMD Portability & Predicate Block Skipping (`v0.5`)
+
+Because the pre-packed FastScan layout groups vectors into 16-lane blocks (`16 × 1 byte = 128 bits`), the exact same on-disk and in-memory binary representation maps 1-to-1 onto three 128-bit SIMD table-lookup instructions without changing a single byte of the index format:
+
+| Target ISA | 4-bit LUT Lookup (16 lanes) | Stage-2 `int8` Dot Product | Binary / Packaging |
+|---|---|---|---|
+| **ARM64 NEON** | `vqtbl1q_u8` | `vdotq_s32` / `vmovl_s8` | `py3-none-macosx_*_arm64.whl` |
+| **WebAssembly SIMD128** | `wasm_i8x16_swizzle` | `wasm_i32x4_dot_i16x8` | `52 KB` freestanding `hadamard_index.wasm` |
+| **x86_64 SSSE3** | `_mm_shuffle_epi8` | `_mm_madd_epi16` | `py3-none-manylinux_2_28_x86_64.whl` |
+
+Following SIMD predicate evaluation and vectorized database scan design (Zhou & Ross, SIGMOD 2002), `rabitq_search_packed_filtered_topk` evaluates general conjunctive filters — an arbitrary 1-bit/row `allow_bitmap`, 32-bit source bitmask `(type_bits[i] & type_mask) != 0`, and exact `int32` date bounds `[min_date, max_date]` — into a 16-bit block mask `mask16` **before** touching the quantized code block. Whenever `mask16 == 0`, the entire 16-vector LUT accumulation is skipped, eliminating memory traffic on filtered-out blocks across NEON, WebAssembly SIMD128, and x86_64 SSSE3 alike.
+
 ---
 
 ## 5. Orthogonal Nuisance Subspace Projection (`arXiv:2508.13653`, `arXiv:2102.01862`)
@@ -261,3 +273,4 @@ All citations below are verified against primary literature with exact equation/
 | *Orthogonal Projection Norm* (Proposition 2) | https://arxiv.org/abs/2102.01862 | $\|P\|_2 = 1$, $\operatorname{rank}(P) = \|P\|_F^2 = \operatorname{Tr}(PP^\top)$ |
 | *Scalar Quantizer Bound* (Lemma A.1) | https://arxiv.org/abs/2401.01258 | Worst-case $\ell_2$ error bound $(\sqrt{D}/2^B) R$ |
 | *Uniformly Dithered Scalar Quantizer* (Lemma G.6) | https://arxiv.org/abs/2405.18886 | Zero-mean error with variance $\le R^2 / (2^B - 1)^2$ |
+| Zhou & Ross, *Implementing database operations using SIMD instructions* | ACM SIGMOD 2002 — https://doi.org/10.1145/564691.564709 | Vectorized SIMD scan evaluation & predicate filtering over packed register blocks |

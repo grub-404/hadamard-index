@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hadamard-index"
-version = "0.4.0"
-description = "Zero-bloat ARM64 NEON Matryoshka Hadamard 1/2/4-bit Lloyd-Max RaBitQ, PCA Subspace, IVF-RaBitQ + int8 + SQLite FTS5 hybrid vector store"
+version = "0.5.0"
+description = "Zero-bloat C99 (ARM64 NEON, WASM SIMD128, x86_64 SSSE3) Matryoshka Hadamard 1/2/4-bit Lloyd-Max RaBitQ, PCA Subspace, IVF-RaBitQ + int8 + SQLite FTS5 hybrid vector store"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-keywords = ["vector-search", "hadamard", "rabitq", "quantization", "arm64", "neon", "sqlite", "fts5", "ann"]
+keywords = ["vector-search", "hadamard", "rabitq", "quantization", "arm64", "neon", "wasm", "simd", "sqlite", "fts5", "ann"]
 dependencies = ["numpy>=1.26"]
 
 [project.urls]

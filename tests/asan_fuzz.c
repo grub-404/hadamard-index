@@ -387,6 +387,59 @@ static void test_encode_split_zeroes_proj_mu_with_subspace(void) {
     for (size_t i = 0; i < 5u; i++) assert(pm[i] == 0.0f);
 }
 
+static void test_packed_general_filters(void) {
+    const size_t n = 37u;
+    const size_t dim = 128u;
+    const size_t bpv = dim / 8u;
+    const size_t nblk = (n + 15u) / 16u;
+    float vecs[37u * 128u];
+    float fac[37];
+    uint8_t codes[37u * 16u];
+    uint8_t packed[3u * 16u * 16u];
+    uint8_t bmp[5] = {0};
+    uint32_t tbits[37];
+    int32_t dates[37];
+    int64_t out_idx[16];
+    float out_sc[16];
+
+    for (size_t i = 0; i < n; i++) {
+        make_unit_random(vecs + i * dim, dim);
+        tbits[i] = 1u << (i % 5u);
+        dates[i] = (i % 7u == 0u) ? 0 : (int32_t)(20200101 + (int32_t)i * 100);
+        if (i % 2u == 0u) {
+            bmp[i >> 3] |= (uint8_t)(1u << (i & 7u));
+        }
+    }
+    assert(rabitq_encode_1bit(vecs, n, dim, NULL, 2, codes, fac, NULL) == 0);
+    assert(fastscan_pack_blocks(codes, n, bpv, packed) == 0);
+    assert(nblk == 3u);
+
+    uint32_t mask = (1u << 1u) | (1u << 3u);
+    int32_t min_d = 20200501;
+    int32_t max_d = 20203001;
+    size_t got = rabitq_search_packed_filtered_topk(
+        packed, fac, NULL, NULL, NULL, NULL, NULL,
+        bmp, tbits, dates, n, dim, 1, vecs, NULL, NULL, 0u,
+        mask, min_d, max_d, 2, 16u, 10u, out_idx, out_sc, NULL
+    );
+    assert(got > 0u);
+    for (size_t k = 0; k < got; k++) {
+        size_t id = (size_t)out_idx[k];
+        assert(id < n);
+        assert((id % 2u) == 0u);
+        assert((tbits[id] & mask) != 0u);
+        assert(dates[id] >= min_d && dates[id] <= max_d);
+        assert(isfinite(out_sc[k]));
+    }
+
+    size_t got_empty = rabitq_search_packed_filtered_topk(
+        packed, fac, NULL, NULL, NULL, NULL, NULL,
+        bmp, tbits, dates, n, dim, 1, vecs, NULL, NULL, 0u,
+        1u << 31u, 0, 0, 2, 16u, 10u, out_idx, out_sc, NULL
+    );
+    assert(got_empty == 0u);
+}
+
 int main(void) {
     test_null_and_overflow_guards();
     test_nan_inf_and_edge_sizes();
@@ -394,6 +447,7 @@ int main(void) {
     test_factors_null_exact_match_ranks_first();
     test_ivf_scaled_centroids_and_empty_lists();
     test_encode_split_zeroes_proj_mu_with_subspace();
+    test_packed_general_filters();
     printf("ASan/UBSan adversarial security harness: ALL PASSED\n");
     return 0;
 }

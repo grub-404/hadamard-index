@@ -1,10 +1,13 @@
 # hadamard-index
 
-Local-first **C99 / ARM64 NEON** vector index and **SQLite FTS5** hybrid store: 1-bit, 2-bit, and hierarchical 2+2 4-bit Lloyd-Max RaBitQ, Rank-$r$ PCA Subspace compression, `IVFRaBitQIndex`, and `int8` rescoring.
+Local-first **C99 (ARM64 NEON, WebAssembly SIMD128, x86_64 SSSE3)** vector index and **SQLite FTS5** hybrid store: 1-bit, 2-bit, and hierarchical 2+2 4-bit Lloyd-Max RaBitQ, Rank-$r$ PCA Subspace compression, `IVFRaBitQIndex`, general bitmap/bitmask/date filtering, and `int8` rescoring.
 
-- **Single-file C99/NEON core** ([`src/hadamard_index/_fastscan.c`](src/hadamard_index/_fastscan.c), zero C dependencies) with `numpy>=1.26` as the sole Python runtime dependency and prebuilt wheels for macOS `arm64` and Linux `x86_64` (plus automatic fallback to C compilation or NumPy).
-- **Two complementary APIs:**
-  - `HadamardStore` — crash-safe, `mmap`-backed hybrid vector + SQLite FTS5 folder store with pre-packed 16-vector NEON FastScan (`1`/`2`/`4`-bit split + optional `int8`), `delete()`, `add(..., on_duplicate="skip"|"update"|"error")`, `reload_tail()`, and `convex` or Reciprocal Rank Fusion (`rrf`).
+- **Single-file C99 SIMD core** ([`src/hadamard_index/_fastscan.c`](src/hadamard_index/_fastscan.c), zero C dependencies): identical 16-vector pre-packed block layout across **ARM64 NEON** (`vqtbl1q_u8`), **WebAssembly SIMD128** (`wasm_i8x16_swizzle`, `52 KB` `.wasm`), and **x86_64 SSSE3** (`_mm_shuffle_epi8`).
+- **Python & Node.js / Serverless / Browser packages:**
+  - Python: `numpy>=1.26` as the sole runtime dependency, with universal `py3-none-*` prebuilt wheels for macOS `arm64` and Linux `manylinux_2_28_x86_64` (SSSE3).
+  - JavaScript ([`js/`](js/)): zero-dependency ESM wrapper + `52 KB` freestanding `hadamard_index.wasm` covering ARM Macs, x86_64 serverless servers, and browsers with one binary.
+- **Two complementary Python APIs + general filters:**
+  - `HadamardStore` — crash-safe, `mmap`-backed hybrid vector + SQLite FTS5 folder store with pre-packed 16-vector SIMD FastScan (`1`/`2`/`4`-bit split + optional `int8`), `delete()`, `add(..., on_duplicate="skip"|"update"|"error")`, general filters (`allow_bitmap`, 32-bit `type_bits`/`type_mask`, exact `int32` `dates`), `reload_tail()`, and `convex` or Reciprocal Rank Fusion (`rrf`).
   - `IVFRaBitQIndex` — multi-centroid IVF-RaBitQ index with `save()`/`load()` (`mmap`) and local orthogonal cluster decomposition for larger corpora.
 - **Supported dimensions:** `128`, `256`, `512`, `768`, `1024` (dense and Matryoshka embeddings).
 - **Hardened:** `SIGKILL`-safe commit watermark with automatic open-time file truncation, cross-process `flock`, `O_NOFOLLOW` symlink checks, `PRAGMA trusted_schema = OFF`, and CI ASan + UBSan ([**SECURITY.md**](SECURITY.md)).
@@ -121,10 +124,36 @@ ids, scores = reloaded.search(vecs[42], out_k=10, nprobe=24, cand_k=256)
 reloaded.close()
 ```
 
-### 3. C99 Shared Library & FFI (Rust, Node/Electron, Swift)
+### 3. WebAssembly SIMD128 (Node.js / Serverless / Browser)
+
+The 16-vector pre-packed block layout matches the 128-bit WebAssembly SIMD register width (`v128_t`), mapping ARM64 `vqtbl1q_u8` 1-to-1 onto `wasm_i8x16_swizzle`. On **50,239 `768-d` vectors (`top-200`, `candK=1024`)** in Node.js `v24` (M3 Pro), 1-bit packed + `int8` scans in **`0.86 ms` unfiltered / `0.61 ms` bitmask+date filtered** using **`41.6 MB`** (vs `154 MB` `float32`, **73% less memory**) from a **`52 KB`** zero-import `.wasm` binary:
+
+```js
+import { loadHadamardWasm, buildAllowBitmap } from "./js/index.mjs";
+
+const hi = await loadHadamardWasm();
+const enc = hi.encode1Bit(vectors, n, 768, { hadamard: 2 });
+const packed = hi.packBlocks(enc.codes, n, 768 >> 3);
+const { int8Vecs } = hi.quantizeInt8(vectors, n, 768);
+
+const index = hi.createIndex({
+  packedCodes: packed, n, dim: 768, bitsPerDim: 1,
+  factors: enc.factors, int8Vecs, typeBits, dates, hadamard: 2,
+});
+const { indices, scores } = index.search(query, {
+  candK: 512, outK: 200,
+  typeMask: (1 << 0) | (1 << 2),
+  minDate: 20240101, maxDate: 20251231,
+  allowBitmap: buildAllowBitmap(n, allowedRows),
+});
+index.close();
+```
+
+### 4. C99 Shared Library, WASM Build & FFI (Rust, Node/Electron, Swift)
 
 ```bash
-make lib  # -> libhadamard_index.dylib (macOS) or libhadamard_index.so (Linux)
+make lib   # -> libhadamard_index.dylib (macOS) or libhadamard_index.so (Linux)
+make wasm  # -> js/hadamard_index.wasm (freestanding wasm32-simd128)
 ```
 
 - C99 ABI header: [`include/hadamard_index.h`](include/hadamard_index.h)
@@ -136,7 +165,8 @@ make lib  # -> libhadamard_index.dylib (macOS) or libhadamard_index.so (Linux)
 ## Development & License
 
 ```bash
-make lib
+make lib && make wasm
+node --test js/test.mjs
 PYTHONPATH=src pytest -v
 ruff check . && ruff format --check .
 MYPYPATH=src mypy --strict src tests benchmarks

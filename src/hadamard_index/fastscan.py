@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,7 @@ __all__ = [
     "RaBitQ4BitSplitEncoded",
     "RaBitQEncoded",
     "RaBitQSubspaceEncoded",
+    "build_allow_bitmap",
     "encode_rabitq_1bit",
     "encode_rabitq_2bit",
     "encode_rabitq_4bit_split",
@@ -108,6 +110,25 @@ def _c_ptr(
     return c_arr, int(c_arr.ctypes.data)
 
 
+def build_allow_bitmap(n: int, allowed_indices: Iterable[int]) -> npt.NDArray[np.uint8]:
+    if n < 0:
+        raise ValueError(f"n must be non-negative, got {n}")
+    bitmap = np.zeros((n + 7) // 8, dtype=np.uint8)
+    if n == 0:
+        return bitmap
+    if isinstance(allowed_indices, np.ndarray):
+        arr = allowed_indices.reshape(-1)
+        valid = arr[(arr >= 0) & (arr < n)].astype(np.int64, copy=False)
+        if valid.size:
+            np.bitwise_or.at(bitmap, valid >> 3, (np.uint8(1) << (valid & 7).astype(np.uint8)))
+        return bitmap
+    for idx in allowed_indices:
+        iv = int(idx)
+        if 0 <= iv < n:
+            bitmap[iv >> 3] |= np.uint8(1 << (iv & 7))
+    return bitmap
+
+
 def _decode_code_dot_numpy(
     codes_u8: npt.NDArray[np.uint8],
     q_rot: npt.NDArray[np.float32],
@@ -116,14 +137,19 @@ def _decode_code_dot_numpy(
 ) -> npt.NDArray[np.float32]:
     if bits_per_dim == 1:
         unpacked = np.unpackbits(codes_u8, axis=1, bitorder="little")[:, :dim]
-        return (np.where(unpacked > 0, 1.0, -1.0).astype(np.float32) @ q_rot).astype(np.float32, copy=False)
+        res1: npt.NDArray[np.float32] = np.asarray(
+            np.where(unpacked > 0, 1.0, -1.0).astype(np.float32) @ q_rot,
+            dtype=np.float32,
+        )
+        return res1
     n = int(codes_u8.shape[0])
     q_idx = np.empty((n, dim), dtype=np.uint8)
     q_idx[:, 0::4] = codes_u8 & np.uint8(3)
     q_idx[:, 1::4] = (codes_u8 >> np.uint8(2)) & np.uint8(3)
     q_idx[:, 2::4] = (codes_u8 >> np.uint8(4)) & np.uint8(3)
     q_idx[:, 3::4] = (codes_u8 >> np.uint8(6)) & np.uint8(3)
-    return (LLOYD2_LEVELS[q_idx] @ q_rot).astype(np.float32, copy=False)
+    res2: npt.NDArray[np.float32] = np.asarray(LLOYD2_LEVELS[q_idx] @ q_rot, dtype=np.float32)
+    return res2
 
 
 def _code_filter_mask(filter_codes: npt.NDArray[np.uint8], filter_mode: int) -> npt.NDArray[np.bool_]:
@@ -403,6 +429,12 @@ def rabitq_search_packed_topk(
     years: npt.NDArray[np.int16] | None = None,
     min_year: int = 0,
     max_year: int = 0,
+    allow_bitmap: npt.NDArray[np.uint8] | None = None,
+    type_bits: npt.NDArray[np.uint32] | None = None,
+    type_mask: int = 0,
+    dates: npt.NDArray[np.int32] | None = None,
+    min_date: int = 0,
+    max_date: int = 0,
     hadamard: bool | int = 2,
     seed: int | None = None,
     use_native: bool = True,
@@ -416,9 +448,28 @@ def rabitq_search_packed_topk(
         raise ValueError(f"bits_per_dim must be 1, 2, or 4, got {bits_per_dim}")
     if centroid is not None and proj_mu is None:
         raise ValueError("centroid requires proj_mu")
+    if isinstance(type_mask, bool) or not (0 <= int(type_mask) <= 0xFFFFFFFF):
+        raise ValueError(f"type_mask must be a uint32 integer, got {type_mask!r}")
+    if isinstance(min_date, bool) or not (-2147483648 <= int(min_date) <= 2147483647):
+        raise ValueError(f"min_date must be an int32 integer, got {min_date!r}")
+    if isinstance(max_date, bool) or not (-2147483648 <= int(max_date) <= 2147483647):
+        raise ValueError(f"max_date must be an int32 integer, got {max_date!r}")
     resolved_seed = resolve_rotation_seed(seed)
     if n <= 0 or cand_k <= 0 or out_k <= 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    t_mask = int(type_mask)
+    d_min = int(min_date)
+    d_max = int(max_date)
+    use_general = (
+        allow_bitmap is not None
+        or (type_bits is not None and t_mask != 0)
+        or (dates is not None and (d_min != 0 or d_max != 0))
+    )
+    use_legacy = (filter_codes is not None and filter_mode != -1) or (
+        years is not None and (min_year > 0 or max_year > 0)
+    )
+    bmp_bytes = (n + 7) // 8
 
     h_mode = _hadamard_mode(hadamard)
     stage1_bits = 1 if bits_per_dim == 1 else 2
@@ -468,18 +519,6 @@ def rabitq_search_packed_topk(
             _i8, i8_ptr = _c_ptr(int8_vecs, np.int8, min_size=n * dim, name="int8_vecs")
             _cen, centroid_ptr = _c_ptr(centroid if rank == 0 else None, np.float32, shape=(dim,), name="centroid")
             _bu, bu_ptr = _c_ptr(basis_c, np.float32, shape=(rank, dim) if rank > 0 else None, name="basis_u")
-            _fc, fc_ptr = _c_ptr(
-                filter_codes if filter_mode != -1 else None,
-                np.uint8,
-                min_size=n,
-                name="filter_codes",
-            )
-            _yr, years_ptr = _c_ptr(
-                years if (min_year > 0 or max_year > 0) else None,
-                np.int16,
-                min_size=n,
-                name="years",
-            )
             scratch_ptr = (
                 int(scratch.ctypes.data)
                 if scratch is not None
@@ -492,6 +531,87 @@ def rabitq_search_packed_topk(
             want_out = min(out_k, want_c)
             out_idx = np.empty(want_out, dtype=np.int64)
             out_score = np.empty(want_out, dtype=np.float32)
+
+            if use_general:
+                eff_bmp = allow_bitmap
+                if use_legacy:
+                    lmask = np.ones(n, dtype=np.bool_)
+                    if filter_codes is not None and filter_mode != -1:
+                        if filter_mode < -3 or filter_mode >= 256:
+                            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+                        lmask &= _code_filter_mask(np.ascontiguousarray(filter_codes, dtype=np.uint8)[:n], filter_mode)
+                    if years is not None and (min_year > 0 or max_year > 0):
+                        yr_c = np.ascontiguousarray(years, dtype=np.int16)[:n]
+                        lmask &= yr_c > 0
+                        if min_year > 0:
+                            lmask &= yr_c >= min_year
+                        if max_year > 0:
+                            lmask &= yr_c <= max_year
+                    legacy_bmp = np.packbits(lmask.astype(np.uint8), bitorder="little")
+                    if eff_bmp is not None:
+                        _eb, _ = _c_ptr(eff_bmp, np.uint8, min_size=bmp_bytes, name="allow_bitmap")
+                        assert _eb is not None
+                        eff_bmp = np.bitwise_and(_eb[:bmp_bytes], legacy_bmp[:bmp_bytes])
+                    else:
+                        eff_bmp = legacy_bmp
+                _bmp, bmp_ptr = _c_ptr(eff_bmp, np.uint8, min_size=bmp_bytes, name="allow_bitmap")
+                _tb, tb_ptr = _c_ptr(
+                    type_bits if t_mask != 0 else None,
+                    np.uint32,
+                    min_size=n,
+                    name="type_bits",
+                )
+                _dt, dt_ptr = _c_ptr(
+                    dates if (d_min != 0 or d_max != 0) else None,
+                    np.int32,
+                    min_size=n,
+                    name="dates",
+                )
+                with scoped_native_seed(lib, resolved_seed):
+                    written = int(
+                        lib.rabitq_search_packed_filtered_topk(
+                            packed_c.ctypes.data,
+                            factors_ptr,
+                            proj_ptr,
+                            sq_ptr,
+                            lo2_ptr,
+                            ff_ptr,
+                            i8_ptr,
+                            bmp_ptr,
+                            tb_ptr,
+                            dt_ptr,
+                            n,
+                            dim,
+                            int(bits_per_dim),
+                            q_unit.ctypes.data,
+                            centroid_ptr,
+                            bu_ptr,
+                            rank,
+                            t_mask,
+                            d_min,
+                            d_max,
+                            h_mode,
+                            int(want_c),
+                            int(want_out),
+                            out_idx.ctypes.data,
+                            out_score.ctypes.data,
+                            scratch_ptr,
+                        )
+                    )
+                return out_idx[:written], out_score[:written]
+
+            _fc, fc_ptr = _c_ptr(
+                filter_codes if filter_mode != -1 else None,
+                np.uint8,
+                min_size=n,
+                name="filter_codes",
+            )
+            _yr, years_ptr = _c_ptr(
+                years if (min_year > 0 or max_year > 0) else None,
+                np.int16,
+                min_size=n,
+                name="years",
+            )
             with scoped_native_seed(lib, resolved_seed):
                 written = int(
                     lib.rabitq_search_packed_topk(
@@ -525,19 +645,37 @@ def rabitq_search_packed_topk(
             return out_idx[:written], out_score[:written]
 
     mask = np.ones(n, dtype=np.bool_)
+    if allow_bitmap is not None:
+        bmp_c = np.ascontiguousarray(allow_bitmap, dtype=np.uint8).reshape(-1)
+        if bmp_c.size < bmp_bytes:
+            raise ValueError(f"allow_bitmap size {bmp_c.size} < required {bmp_bytes}")
+        mask &= np.unpackbits(bmp_c[:bmp_bytes], bitorder="little")[:n].astype(np.bool_)
     if filter_codes is not None and filter_mode != -1:
-        if filter_mode == -2:
-            mask &= (filter_codes == 0) | (filter_codes == 6)
-        elif filter_mode == -3:
-            mask &= filter_codes < 7
-        else:
-            mask &= filter_codes == filter_mode
+        if filter_mode < -3 or filter_mode >= 256:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+        mask &= _code_filter_mask(np.ascontiguousarray(filter_codes, dtype=np.uint8)[:n], filter_mode)
     if years is not None and (min_year > 0 or max_year > 0):
-        mask &= years > 0
+        yr_c = np.ascontiguousarray(years, dtype=np.int16)[:n]
+        mask &= yr_c > 0
         if min_year > 0:
-            mask &= years >= min_year
+            mask &= yr_c >= min_year
         if max_year > 0:
-            mask &= years <= max_year
+            mask &= yr_c <= max_year
+    if type_bits is not None and t_mask != 0:
+        tb_c = np.ascontiguousarray(type_bits, dtype=np.uint32).reshape(-1)
+        if tb_c.size < n:
+            raise ValueError(f"type_bits size {tb_c.size} < required {n}")
+        mask &= (tb_c[:n] & np.uint32(t_mask)) != 0
+    if dates is not None and (d_min != 0 or d_max != 0):
+        dt_c = np.ascontiguousarray(dates, dtype=np.int32).reshape(-1)
+        if dt_c.size < n:
+            raise ValueError(f"dates size {dt_c.size} < required {n}")
+        dt_slice = dt_c[:n]
+        mask &= dt_slice != 0
+        if d_min != 0:
+            mask &= dt_slice >= d_min
+        if d_max != 0:
+            mask &= dt_slice <= d_max
     pool = np.arange(n, dtype=np.int64) if bool(mask.all()) else np.flatnonzero(mask)
     if len(pool) == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)

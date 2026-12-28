@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any
 
@@ -34,13 +36,16 @@ class CustomHook(BuildHookInterface):
             raise RuntimeError("HADAMARD_BUILD_EXT=1 requires a C compiler (clang, gcc, or cc) on PATH")
 
         flags = ["-O3", "-std=c99", "-shared", "-fPIC"]
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            flags.append("-mssse3")
         if not sys.platform.startswith("win"):
             flags.append("-fstack-protector-strong")
         subprocess.run([cc, *flags, str(src), "-o", str(out), "-lm"], check=True)
         self._built = out
 
+        plat = os.environ.get("HADAMARD_WHEEL_PLAT") or sysconfig.get_platform().replace("-", "_").replace(".", "_")
         build_data["pure_python"] = False
-        build_data["infer_tag"] = True
+        build_data["tag"] = f"py3-none-{plat}"
         force_include: dict[str, str] = build_data.setdefault("force_include", {})
         force_include[str(out.relative_to(root))] = f"hadamard_index/{out.name}"
 
