@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - label: macos-latest
-            runner: macos-14
+            runner: macos-15
           - label: ubuntu-latest
             runner: ubuntu-latest
     runs-on: ${{ matrix.runner }}
