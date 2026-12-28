@@ -79,7 +79,6 @@ def make_dataset(
         mean_dir = rng.standard_normal(dim).astype(np.float32)
         mean_dir = (mean_dir / np.float32(np.linalg.norm(mean_dir))).astype(np.float32)
         spectrum = (np.arange(1, dim + 1, dtype=np.float32) ** np.float32(-0.55)).astype(np.float32)
-        spectrum[:8] *= np.float32(2.5)
         spectrum = (spectrum / np.float32(np.linalg.norm(spectrum))).astype(np.float32)
         raw = (rng.standard_normal((n, dim)).astype(np.float32) * spectrum[None, :]).astype(np.float32)
         corpus = (np.float32(0.68) * mean_dir[None, :] + np.float32(1.05) * raw).astype(np.float32)
@@ -92,7 +91,7 @@ def make_dataset(
         return corpus, queries
 
     if kind == "clustered":
-        n_clusters = 64
+        n_clusters = 100
         global_dir = rng.standard_normal(dim).astype(np.float32)
         global_dir = (global_dir / np.float32(np.linalg.norm(global_dir))).astype(np.float32)
         centers = (

@@ -216,15 +216,13 @@ def pack_bits_256(
     *,
     hadamard: bool = True,
     seed: int | None = None,
-) -> npt.NDArray[np.uint16] | npt.NDArray[np.uint8]:
-
+) -> npt.NDArray[np.uint16]:
     arr = np.asarray(mat, dtype=np.float32)
     if arr.ndim == 1:
         if arr.shape[0] != 256:
             raise ValueError(f"pack_bits_256 requires 256 values, got {arr.shape[0]}")
         row = fwht256_rotate(arr[None, :], seed=seed) if hadamard else arr[None, :]
-        packed_row: npt.NDArray[np.uint8] = np.packbits((row > 0.0).astype(np.uint8), axis=1, bitorder="little")
-        return packed_row.reshape(-1)
+        return np.packbits((row > 0.0).astype(np.uint8), axis=1, bitorder="little").view(np.uint16).reshape(-1)
     src = fwht256_rotate(arr, seed=seed) if hadamard else arr
     return np.packbits((src > 0.0).astype(np.uint8), axis=1, bitorder="little").view(np.uint16)
 

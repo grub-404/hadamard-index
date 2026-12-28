@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -452,7 +453,11 @@ class IVFRaBitQIndex:
         cand_k: int,
         out_k: int,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
-        sims = (self.centroids @ q_unit).astype(np.float32)
+        c_norms = np.linalg.norm(self.centroids, axis=1, keepdims=True)
+        c_unit = np.where(c_norms > 1e-8, self.centroids / np.maximum(c_norms, 1e-8), 0.0).astype(np.float32)
+        sims = (c_unit @ q_unit).astype(np.float32)
+        valid_c = (c_norms[:, 0] > 1e-8) & np.isfinite(sims)
+        sims = np.where(valid_c, sims, np.float32(-1e30))
         probes = np.argsort(-sims, kind="stable")[:nprobe]
         offs = self.list_offsets.astype(np.int64)
         packed_offs = self.list_packed_byte_offsets.astype(np.int64)
@@ -477,7 +482,7 @@ class IVFRaBitQIndex:
                 lo2_codes=None if self.lo2_codes is None else self.lo2_codes[s:e],
                 f_fine=None if self.f_fine is None else self.f_fine[s:e],
                 int8_vecs=None if self.int8_vecs is None else self.int8_vecs[s:e],
-                centroid=self.centroids[list_id],
+                centroid=c_unit[list_id],
                 hadamard=self.hadamard,
                 seed=self.rotation_seed,
                 use_native=False,
@@ -623,6 +628,18 @@ class IVFRaBitQIndex:
         if self._closed:
             return
         self._closed = True
+        retired: tuple[Any, ...] = (
+            self.centroids,
+            self.list_offsets,
+            self.list_packed_byte_offsets,
+            self.orig_ids,
+            self.packed_codes,
+            self.factors,
+            self.proj_mu,
+            self.lo2_codes,
+            self.f_fine,
+            self.int8_vecs,
+        )
         self.centroids = np.empty((0, self.dim), dtype=np.float32)
         self.list_offsets = np.empty(0, dtype=np.uint64)
         self.list_packed_byte_offsets = np.empty(0, dtype=np.uint64)
@@ -633,3 +650,8 @@ class IVFRaBitQIndex:
         self.lo2_codes = None
         self.f_fine = None
         self.int8_vecs = None
+        for arr in retired:
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                with contextlib.suppress(Exception):
+                    mm.close()

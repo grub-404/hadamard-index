@@ -60,6 +60,15 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir dist
 
+      - name: Tag Linux wheel as manylinux via auditwheel
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install auditwheel patchelf
+          auditwheel repair dist/*.whl -w dist_repaired
+          rm -f dist/*.whl
+          mv dist_repaired/*.whl dist/
+          rmdir dist_repaired
+
       - name: Smoke-test prebuilt wheel without runtime compilation
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}

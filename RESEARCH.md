@@ -110,28 +110,28 @@ $$x_i = U_r^\top c_i + r_i, \quad c_i = U_r x_i \in \mathbb{R}^r, \quad r_i \per
 $$q = U_r^\top b_q + q_\perp, \quad b_q = U_r q \in \mathbb{R}^r, \quad q_\perp \perp \operatorname{span}(U_r), \quad \|q_\perp\|_2^2 = 1 - \|b_q\|_2^2,$$
 $$\widehat{\langle x_i, q \rangle}_{\text{Sub-RaBitQ}} = \langle c_i, b_q \rangle + f_i \langle \tilde{c}_i, P_D q_\perp \rangle, \qquad \operatorname{Var}_{P_D} \propto \frac{D_b / (1 - D_b)}{D}\,(1 - \|c_i\|_2^2)(1 - \|b_q\|_2^2).$$
 
-Because $|c_{i,k}| \le 1$, each subspace coordinate is stored in **Q14 `int16` fixed-point** (`round(c * 16383)`, max coordinate error $< 3.05 \times 10^{-5}$) at just **$2r$ bytes/vector** (`16 B/vec` for $r=8$). On anisotropic 100k 256-d embeddings, rank-8 PCA shrinks mean residual energy $\mathbb{E}[\|r_i\|_2^2]$ from `0.58` to `0.130`, shrinking RaBitQ estimation variance by **$\sim 20\times$**:
-- **1-bit PCA-8 RaBitQ (`52 B/vec`, zero `int8`)** achieves `R@10 = 0.784`, `R@20 = 0.828`, `S1@128 = 1.000`, `RMSE = 0.0070` in `0.433 ms` — dominating rank-1 2-bit RaBitQ (`72 B/vec`, `R@10 = 0.740`, `RMSE = 0.0106`, `0.671 ms`) in **recall, memory, AND latency simultaneously**!
-- **2-bit PCA-8 RaBitQ (`84 B/vec`, zero `int8`)** hits `R@10 = 0.894`, `R@20 = 0.908`, `RMSE = 0.0030` (256-d) and `R@10 = 0.922`, `RMSE = 0.0020` (768-d, `212 B/vec`).
+Because $|c_{i,k}| \le 1$, each subspace coordinate is stored in **Q14 `int16` fixed-point** (`round(c * 16383)`, max coordinate error $< 3.05 \times 10^{-5}$) at just **$2r$ bytes/vector** (`16 B/vec` for $r=8$). Because estimation variance scales with $(1 - \|c_i\|_2^2)(1 - \|b_q\|_2^2)$, removing a dominant low-rank subspace reduces residual variance quadratically whenever both $x_i$ and $q$ align with $\operatorname{span}(U_r)$ (whereas on isotropic random vectors, where $\mathbb{E}[\|c_i\|_2^2] = r/D = 8/256 = 3.1\%$, the gain is negligible):
+- On **99k real OpenAI `text-embedding-3-small` DBpedia embeddings (`256-d`)**, 1-bit PCA-8 (`52 B/vec`, zero `int8`) reaches `R@10 = 0.637` in `0.522 ms`, and 4-bit Split PCA-8 (`152 B/vec`, zero `int8`) reaches `R@10 = 0.942`, `R@20 = 0.948` in `0.742 ms`.
+- On **synthetic `100k` `256-d` distributions** (no rank-8 spike), 1-bit PCA-8 lifts Recall@10 from `0.410` to `0.622` on smooth power-law anisotropic vectors, from `0.370` to `0.410` on 100-cluster vectors, and from `0.264` to `0.284` on isotropic vectors.
 
 ### 3.5 Hierarchical 2+2 = 4-Bit Lloyd-Max Bit-Plane RaBitQ (`v0.3`, Zero Duplicate Bits)
 
-By Lloyd's scalar quantization conditions (Lloyd, IEEE TIT 1982) and the inner-product distortion lower bound (`arXiv:2410.13780`, Theorem 8), the MSE-optimal **4-bit (16-level) Gaussian Lloyd-Max quantizer** achieves distortion $D_4 = 0.009564$ ($\cos^2 \approx 0.99044$), yielding RaBitQ variance:
+By Lloyd's scalar quantization conditions (Lloyd, IEEE TIT 1982) and the inner-product distortion lower bound (`arXiv:2410.13780`, Theorem 8), the MSE-optimal **4-bit (16-level) Gaussian Lloyd-Max quantizer** achieves distortion $D_4 \approx 0.009497$ ($\cos^2 \approx 0.99050$), yielding RaBitQ variance:
 
-$$\operatorname{Var}_{P_D}\!\left(\widehat{\langle x_i, q \rangle}_{\text{RaBitQ-4b}}\right) \approx \frac{0.009564 / 0.99044}{D}\,(1 - \|c_i\|_2^2)(1 - \|b_q\|_2^2) \approx \frac{0.00966}{D}\,(1 - \|c_i\|_2^2)(1 - \|b_q\|_2^2)$$
+$$\operatorname{Var}_{P_D}\!\left(\widehat{\langle x_i, q \rangle}_{\text{RaBitQ-4b}}\right) \approx \frac{0.009497 / 0.99050}{D}\,(1 - \|c_i\|_2^2)(1 - \|b_q\|_2^2) \approx \frac{0.00959}{D}\,(1 - \|c_i\|_2^2)(1 - \|b_q\|_2^2)$$
 
-— a **59.1× variance reduction over 1-bit** and **13.8× over 2-bit**. Crucially, splitting each 4-bit code $q_4 \in \{0, \dots, 15\}$ into two non-overlapping 2-bit planes:
-- **Coarse plane** $\text{hi}_2 = q_4 \gg 2 \in \{0, 1, 2, 3\}$ with conditional-mean centroids `HI_LLOYD4_COARSE = (-1.6211, -0.5177, +0.5177, +1.6211)` has distortion `0.12337` (within 4.7% of standalone 2-bit Lloyd-Max `0.11747`!) and is stored in the **pre-transposed 16-vector NEON FastScan layout** (`64 B/vec` at 256-d) for Stage-1 scanning (`S1@128 = 1.000`).
+— a **59.5× variance reduction over 1-bit** and **13.9× over 2-bit**. Crucially, splitting each 4-bit code $q_4 \in \{0, \dots, 15\}$ into two non-overlapping 2-bit planes:
+- **Coarse plane** $\text{hi}_2 = q_4 \gg 2 \in \{0, 1, 2, 3\}$ with conditional-mean centroids `HI_LLOYD4_COARSE = (-1.6211, -0.5177, +0.5177, +1.6211)` has distortion `0.12337` (within 4.7% of standalone 2-bit Lloyd-Max `0.11747`) and is stored in the **pre-transposed 16-vector NEON FastScan layout** (`64 B/vec` at 256-d) for Stage-1 scanning.
 - **Fine plane** $\text{lo}_2 = q_4 \mathbin{\&} 3 \in \{0, 1, 2, 3\}$ is stored row-major (`64 B/vec` at 256-d) and is **touched ONLY for the top `cand_k` candidates** in Stage 2, recombining $q_4 = (\text{hi}_2 \ll 2) \mid \text{lo}_2$ with exact `f_fine` calibration.
 
-With **zero duplicate bits** (`140 B/vec` orth-centroid, `152 B/vec` PCA-8 at 256-d — **<50% the RAM of `int8`**):
-- On anisotropic 100k 256-d: **`R@10 = 0.962`, `R@20 = 0.976`, `RMSE = 0.0008`** (`152 B/vec` vs `296 B/vec` `int8`).
-- On anisotropic 100k 512-d: **`R@10 = 0.984`, `R@20 = 0.974`, `RMSE = 0.0006`** (`280 B/vec` — **beats `int8` `0.976` at 48% RAM**).
-- On anisotropic 100k 768-d: **`R@10 = 0.974`, `R@20 = 0.981`, `RMSE = 0.0006`** (`408 B/vec` — **beats `int8` `R@20=0.970` at 47% RAM**).
+With **zero duplicate bits** (`140 B/vec` orth-centroid, `152 B/vec` PCA-8 at 256-d = 51.4% of `296 B/vec` 1-bit+`int8`; `280 B/vec` at 512-d = 47.9% of `584 B/vec`; `408 B/vec` at 768-d = 46.8% of `872 B/vec`):
+- On **99k real OpenAI DBpedia `256-d`**: `R@10 = 0.942`, `R@20 = 0.948` (`152 B/vec` PCA-8) and `R@10 = 0.915` (`149 B/vec` IVF-128 `p=24`, `0.456 ms` — **1.9× faster** and +1.9 pts higher recall than FAISS `IndexIVFRaBitQFastScan 4-bit` at `0.861 ms`, `R@10 = 0.896`).
+- On **99k real OpenAI DBpedia `512-d`**: `R@10 = 0.949`, `R@20 = 0.956` (`280 B/vec` PCA-8) and `R@10 = 0.934` (`277 B/vec` IVF-128 `p=24`, `0.769 ms` vs FAISS `1.138 ms`, `R@10 = 0.923`).
+- On **synthetic `100k` `256-d`** (no rank-8 spike): `R@10 = 0.930` (anisotropic), `0.876` (100-cluster), and `0.836` (isotropic), compared against `0.982 / 0.992 / 0.988` for 2-bit + `int8` (`328 B/vec`).
 
 ### 3.6 Systems Note on $E_8$ Root-Lattice First-Shell Quantization
 
-The $E_8$ lattice is universally optimal in $\mathbb{R}^8$ (Cohn, Kumar, Miller, Radchenko & Viazovska, Annals of Math 2022; `arXiv:2408.08975`) and its 240-point first shell forms a classical 1-bit/dim spherical code (`arXiv:1111.6334`). We prototyped an $E_8$ 240-point first-shell RaBitQ quantizer (`40 B/vec` at 256-d = 32 8-D shell indices + `float32` factor): mathematically, it strictly beats the 1-bit sign hypercube on $\mathbb{E}[\cos^2]$ (`0.7228` vs `0.6816`) and on anisotropic 100k 256-d (`R@10 = 0.492` vs `0.474`, `RMSE = 0.0261` vs `0.0275`). However, asymmetric LUT scoring over 240 lattice points cannot fit in a single 16-entry ARM64 NEON `vqtbl1q_u8` register (requiring 15× more table probes), whereas pre-transposed 4-bit nibble FastScan + rank-8 PCA (`52 B/vec`) reaches `RMSE = 0.0070` at `0.433 ms`. We therefore retain 4-bit nibble LUT FastScan as the C99/NEON production kernel.
+The $E_8$ lattice is universally optimal in $\mathbb{R}^8$ (Cohn, Kumar, Miller, Radchenko & Viazovska, Annals of Math 2022; `arXiv:2408.08975`) and its 240-point first shell forms a classical 1-bit/dim spherical code (`arXiv:1111.6334`). While its first shell beats the 1-bit sign hypercube on $\mathbb{E}[\cos^2]$ (`0.7228` vs `0.6816`), asymmetric LUT scoring over 240 lattice points cannot fit in a single 16-entry ARM64 NEON `vqtbl1q_u8` register (requiring 15× more table probes), whereas pre-transposed 4-bit nibble FastScan executes directly in `vqtbl1q_u8`. We therefore retain 4-bit nibble LUT FastScan as the C99/NEON production kernel.
 
 ---
 
@@ -144,17 +144,17 @@ Both 1-bit and 2-bit/4-bit-coarse codes share a **single unified ARM64 NEON `vqt
 - **2-bit / 4-bit-coarse mode:** 2 dimensions pack into 1 nibble ($4^2 = 16$ Lloyd-Max centroid pairs $(c_a, c_b) \to$ exact same 16-entry `uint8x16_t` LUT).
 - Per-16-byte chunk accumulation uses `uint16x8_t` (max $32 \times 255 = 8160$, overflow-impossible), widened via `vaddw_u16` to `uint32x4_t` for arbitrary Matryoshka widths up to 1024-d.
 
-### 4.2 Zero-Transpose Pre-Packed 16-Vector Block Layout (`v0.3`)
+### 4.2 Zero-Transpose Pre-Packed 16-Vector Block Layout (`v0.3+`)
 
-In `v0.2`, row-major codes required 48 NEON `vtrn1q/vtrn2q` transposition instructions per 16-byte chunk at query time. In `v0.3`, `fastscan_pack_blocks` pre-transposes every 16-vector block into `[block][byte_b][lane_0..15]` layout (Douze et al., IEEE TBD 2025) at index build time. Query-time scanning executes a single contiguous `vld1q_u8` + `vqtbl1q_u8` pair per byte with **zero transpose instructions**, cutting full-scan NEON latency by **17–36%** across 256-d, 512-d, and 768-d (`1.431 ms -> 0.911 ms` on 100k 768-d 1-bit + `int8`).
+Row-major codes required 48 NEON `vtrn1q/vtrn2q` transposition instructions per 16-byte chunk at query time. `fastscan_pack_blocks` pre-transposes every 16-vector block into `[block][byte_b][lane_0..15]` layout (Douze et al., IEEE TBD 2025) at index build time. Query-time scanning executes a single contiguous `vld1q_u8` + `vqtbl1q_u8` pair per byte with **zero transpose instructions**, cutting full-scan NEON latency by ~30–35% across 256-d, 512-d, and 768-d (`1.183 ms -> 0.804 ms` on 100k 768-d 1-bit + `int8` in `benchmarks/results.json`). `HadamardStore` uses this pre-packed FastScan layout directly in `v0.4`.
 
-### 4.3 Multi-Centroid IVF-RaBitQ with Single-Pass `vmaxvq_f32` Block Pruning (`v0.3`)
+### 4.3 Multi-Centroid IVF-RaBitQ with Single-Pass `vmaxvq_f32` Block Pruning (`v0.3+`)
 
 Partitioning large corpora with spherical k-means into $K$ inverted lists (KDD 2023; Douze et al. 2025) delivers a **dual win** for RaBitQ:
 1. **Sublinear scan work:** Probing the top `nprobe` clusters scans only $\approx \text{nprobe}/K$ of the corpus.
-2. **Local centroid variance collapse:** Replacing the global centroid $\hat{\mu}$ with each vector's nearest local cluster centroid $\hat{\mu}_{c(i)}$ shrinks $\|r_{i,c}\|_2^2 = 1 - \langle x_i, \hat{\mu}_{c(i)} \rangle^2$ dramatically, lifting 1-bit + `int8` Recall@10 on 500k clustered vectors from `0.912` (global brute-force) to **`0.976`** (+6.4 pts) while scanning only $16/128 = 12.5\%$ of the corpus!
+2. **Local centroid variance collapse:** Replacing the global centroid $\hat{\mu}$ with each vector's nearest local cluster centroid $\hat{\mu}_{c(i)}$ shrinks $\|r_{i,c}\|_2^2 = 1 - \langle x_i, \hat{\mu}_{c(i)} \rangle^2$, lifting 1-bit + `int8` Recall@10 on 500k synthetic clustered vectors (`100` clusters, `IVF-128 p=16`) from `0.948` (global flat) to `0.978` while dropping p50 latency from `1.673 ms` to `0.536 ms`.
 
-At query time, `rabitq_ivf_search_topk` sorts the `nprobe` selected clusters in **descending order of $\langle q, \hat{\mu}_c \rangle$** so the `cand_k` min-heap fills immediately with high true scores from the closest cluster. For every subsequent 16-vector pre-packed block, NEON computes `float blk_max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3)))` and skips all 16 scalar heap checks whenever `blk_max <= heap_thresh` (cf. hardware-accelerated pruning in VLDB 2025), achieving **`0.196 ms` (5,102 QPS)** on 100k clustered 256-d and **`0.460 ms` (2,174 QPS)** on 100k anisotropic 768-d.
+At query time, `rabitq_ivf_search_topk` sorts the `nprobe` selected clusters in **descending order of $\langle q, \hat{\mu}_c \rangle$** so the `cand_k` min-heap fills immediately with high true scores from the closest cluster. For every subsequent 16-vector pre-packed block, NEON computes `float blk_max = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(s0, s1), vmaxnmq_f32(s2, s3)))` and skips all 16 scalar heap checks whenever `blk_max <= heap_thresh` (cf. hardware-accelerated pruning in VLDB 2025), achieving **`0.364 ms`** (`256-d`) and **`0.571 ms`** (`512-d`) on 99k real OpenAI DBpedia embeddings (`IVF-128, p=24, 1-bit + int8`).
 
 ---
 
@@ -178,84 +178,54 @@ Following the score-based vs rank-based fusion taxonomy (`arXiv:1811.06147`), `H
 
 ---
 
-## 7. Reproducible Recall-vs-Latency-vs-Memory Pareto Benchmarks
+## 7. Reproducible Benchmarks (Real Embeddings & Synthetic Sensitivity)
 
-All benchmarks below were executed on **Apple M3 Pro (`arm64`, single core, NEON enabled)** using `PYTHONPATH=src python3 benchmarks/bench_recall_latency.py --queries 50 --json benchmarks/results.json` (`seed=2026`) against exact `float32` brute-force ground truth (`queries @ corpus.T`). Full raw results are committed in [`benchmarks/results.json`](benchmarks/results.json).
+All benchmarks below were executed on **Apple M3 Pro (`arm64`, 1 thread, NEON enabled)** against exact `float32` cosine ground truth (`queries @ corpus.T`). Full raw outputs are committed in [`benchmarks/results_real.json`](benchmarks/results_real.json) and [`benchmarks/results.json`](benchmarks/results.json).
 
-### 7.1 Anisotropic Embeddings — $N = 100{,}000$, $D = 256$, `cand_k = 256`
+### 7.1 Real Embeddings vs. FAISS 1.15.1 & `sqlite-vec` 0.1.9
 
-Realistic neural embedding geometry: cone mean $\|\mu\| \approx 0.65$, power-law spectrum $\sigma_k \propto k^{-0.55}$, top-8 outlier channels. `float32` baseline = `1024 B/vec` (`97.66 MB`).
+99,000 real OpenAI `text-embedding-3-small` DBpedia Wikipedia embeddings + 100 held-out real queries (`Qdrant/dbpedia-entities-openai3-text-embedding-3-small-512-100K`, `gc.disable()`, 5 warmups, `faiss.omp_set_num_threads(1)`):
 
-| Method | B/vec | Total MB | R@10 | R@20 | S1@128 | Top-20 RMSE | p50 (ms) | QPS |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1-bit Raw Hamming (no rot) | 32 | 3.05 | 0.098 | 0.051 | 0.106 | — | 0.216 | 4,630 |
-| 1-bit FWHT-v1 Asym LUT (v0.1 S1) | 32 | 3.05 | 0.334 | 0.344 | 0.858 | 0.0782 | 0.486 | 2,058 |
-| 1-bit RaBitQ-v2 (orth-centroid, row-major) | 40 | 3.81 | 0.486 | 0.521 | 0.978 | 0.0279 | 0.525 | 1,905 |
-| **1-bit RaBitQ-v3 Packed (orth-cen)** | **40** | **3.81** | **0.486** | **0.521** | **0.978** | **0.0279** | **0.383** | **2,611** |
-| **1-bit PCA-8 Subspace RaBitQ-v3** | **52** | **4.96** | **0.784** | **0.828** | **1.000** | **0.0070** | **0.452** | **2,212** |
-| 2-bit RaBitQ-v3 Packed (orth-cen) | 72 | 6.87 | 0.740 | 0.733 | 1.000 | 0.0106 | 0.557 | 1,795 |
-| **2-bit PCA-8 Subspace RaBitQ-v3** | **84** | **8.01** | **0.894** | **0.908** | **1.000** | **0.0030** | **0.662** | **1,511** |
-| **4-bit Split (2+2) RaBitQ-v3 (orth)** | **140** | **13.35** | **0.908** | **0.908** | **1.000** | **0.0025** | **0.611** | **1,637** |
-| **IVF-64 (p=12) 4-bit Split (zero int8)** | **148** | **14.11** | **0.934** | **0.943** | **0.994** | **0.0016** | **0.340** | **2,941** |
-| **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **152** | **14.50** | **0.962** | **0.976** | **1.000** | **0.0008** | **0.680** | **1,471** |
-| 1-bit FWHT-v1 + int8 (v0.1) | 288 | 27.47 | 0.932 | 0.893 | 0.858 | 0.0006 | 0.468 | 2,137 |
-| **1-bit RaBitQ-v3 Packed + int8** | **296** | **28.23** | **0.970** | **0.974** | **0.978** | **0.0006** | **0.342** | **2,924** |
-| **IVF-64 (p=12) 1-bit + int8** | **304** | **28.99** | **0.968** | **0.971** | **0.992** | **0.0006** | **0.255** | **3,922** |
-| **2-bit RaBitQ-v3 Packed + int8** | **328** | **31.28** | **0.972** | **0.977** | **1.000** | **0.0006** | **0.541** | **1,848** |
+| Dim | Library | Method | B/vec | R@10 | R@20 | p50 (ms) | p95 (ms) | Build |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 256 | hadamard-index | `IVF-128 (p=24)` 1-bit + `int8` | 304 | 0.967 | 0.965 | 0.364 | 0.468 | 2.83s |
+| 256 | hadamard-index | `IVF-128 (p=24)` 4-bit Split (zero `int8`) | 149 | 0.915 | 0.927 | 0.456 | 0.558 | 2.74s |
+| 256 | hadamard-index | `HadamardStore` 1-bit + `int8` (+SQLite) | 300 | 0.985 | 0.978 | 0.594 | 1.413 | 0.95s |
+| 256 | hadamard-index | `HadamardStore` 4-bit Split (+SQLite) | 144 | 0.933 | 0.935 | 0.832 | 0.934 | 0.88s |
+| 256 | hadamard-index | Flat 4-bit Split PCA-8 (zero `int8`) | 152 | 0.942 | 0.948 | 0.742 | 0.920 | 0.56s |
+| 256 | FAISS 1.15.1 | `IndexIVFRaBitQFastScan` 1-bit (`p=24`) | 48 | 0.535 | 0.543 | 0.165 | 0.178 | 0.39s |
+| 256 | FAISS 1.15.1 | `IndexIVFRaBitQFastScan` 4-bit (`p=24`) | 144 | 0.896 | 0.899 | 0.861 | 1.289 | 3.28s |
+| 256 | FAISS 1.15.1 | `IndexIVFSQ8` (`128` lists, `p=24`) | 264 | 0.960 | 0.967 | 1.006 | 1.136 | 0.22s |
+| 256 | FAISS 1.15.1 | `IndexFlatIP` (`float32` exact) | 1024 | 1.000 | 1.000 | 2.566 | 3.808 | 0.01s |
+| 256 | `sqlite-vec` 0.1.9 | `vec0` `int8` | 256 | 0.990 | 0.990 | 28.778 | 28.943 | 0.40s |
+| 512 | hadamard-index | `IVF-128 (p=24)` 1-bit + `int8` | 593 | 0.974 | 0.968 | 0.571 | 0.605 | 5.14s |
+| 512 | hadamard-index | `IVF-128 (p=24)` 4-bit Split (zero `int8`) | 277 | 0.934 | 0.939 | 0.769 | 0.821 | 5.15s |
+| 512 | hadamard-index | `HadamardStore` 1-bit + `int8` (+SQLite) | 588 | 0.998 | 0.996 | 0.800 | 1.070 | 1.47s |
+| 512 | hadamard-index | `HadamardStore` 4-bit Split (+SQLite) | 272 | 0.943 | 0.958 | 1.256 | 1.438 | 1.39s |
+| 512 | FAISS 1.15.1 | `IndexIVFRaBitQFastScan` 1-bit (`p=24`) | 80 | 0.674 | 0.678 | 0.273 | 0.297 | 0.79s |
+| 512 | FAISS 1.15.1 | `IndexIVFRaBitQFastScan` 4-bit (`p=24`) | 272 | 0.923 | 0.921 | 1.138 | 1.728 | 6.93s |
+| 512 | FAISS 1.15.1 | `IndexIVFSQ8` (`128` lists, `p=24`) | 520 | 0.974 | 0.969 | 1.981 | 2.246 | 0.37s |
+| 512 | FAISS 1.15.1 | `IndexFlatIP` (`float32` exact) | 2048 | 1.000 | 1.000 | 4.401 | 5.183 | 0.03s |
+| 512 | `sqlite-vec` 0.1.9 | `vec0` `int8` | 512 | 0.995 | 0.993 | 57.808 | 58.146 | 0.52s |
 
-### 7.2 Clustered Embeddings (64 Topic Clusters) — $N = 100{,}000$ & $N = 500{,}000$, $D = 256$
+### 7.2 Synthetic Distribution Sensitivity (`100k` & `500k`, `256-d`)
 
-| Scale (`cand_k`) | Method | B/vec | Total MB | R@10 | R@20 | S1@128 | Top-20 RMSE | p50 (ms) | QPS |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100k (`256`) | 1-bit FWHT-v1 Asym LUT | 32 | 3.05 | 0.332 | 0.373 | 0.876 | 0.0556 | 0.483 | 2,070 |
-| 100k (`256`) | 1-bit PCA-8 Subspace RaBitQ-v3 | 52 | 4.96 | 0.342 | 0.366 | 0.910 | 0.0434 | 0.458 | 2,183 |
-| 100k (`256`) | 2-bit RaBitQ-v3 Packed (orth-cen) | 72 | 6.87 | 0.566 | 0.566 | 0.998 | 0.0190 | 0.581 | 1,721 |
-| 100k (`256`) | 4-bit Split (2+2) PCA-8 RaBitQ-v3 | 152 | 14.50 | 0.880 | 0.889 | 0.998 | 0.0034 | 0.695 | 1,439 |
-| 100k (`256`) | **IVF-64 (p=12) 4-bit Split (zero int8)** | **148** | **14.11** | **0.922** | **0.931** | **1.000** | **0.0021** | **0.310** | **3,226** |
-| 100k (`256`) | 1-bit RaBitQ-v3 Packed + int8 | 296 | 28.23 | 0.950 | 0.935 | 0.866 | 0.0003 | 0.356 | 2,809 |
-| 100k (`256`) | **IVF-64 (p=12) 1-bit + int8** | **304** | **28.99** | **0.976** | **0.986** | **0.980** | **0.0003** | **0.232** | **4,310** |
-| 100k (`256`) | **2-bit RaBitQ-v3 Packed + int8** | **328** | **31.28** | **0.980** | **0.991** | **0.998** | **0.0003** | **0.557** | **1,795** |
-| 500k (`512`) | 1-bit RaBitQ-v2 (orth-cen) + int8 (row-major) | 296 | 141.14 | 0.912 | 0.885 | 0.704 | 0.0003 | 2.527 | 396 |
-| 500k (`512`) | 2-bit RaBitQ-v2 (orth-cen) + int8 (row-major) | 328 | 156.40 | 0.976 | 0.979 | 0.950 | 0.0003 | 4.080 | 245 |
-| 500k (`512`) | **1-bit RaBitQ-v3 Packed + int8** | **296** | **141.14** | **0.912** | **0.885** | **0.704** | **0.0003** | **1.736** | **576** |
-| 500k (`512`) | **2-bit RaBitQ-v3 Packed + int8** | **328** | **156.40** | **0.976** | **0.979** | **0.950** | **0.0003** | **2.614** | **383** |
-| 500k (`512`) | 4-bit Split (2+2) PCA-8 RaBitQ-v3 | 152 | 72.48 | 0.852 | 0.838 | 0.968 | 0.0034 | 3.189 | 314 |
-| 500k (`512`) | **IVF-128 (p=16) 4-bit Split (zero int8)** | **148** | **70.57** | **0.910** | **0.902** | **1.000** | **0.0017** | **0.876** | **1,142** |
-| 500k (`512`) | **IVF-128 (p=16) 1-bit + int8** | **304** | **144.96** | **0.976** | **0.979** | **0.960** | **0.0003** | **0.767** | **1,304** |
+Synthetic benchmarks (`benchmarks/bench_recall_latency.py`, `seed=2026`, smooth power-law anisotropic spectrum with no rank-8 boost, 100-cluster clustered set decoupled from 64/128 IVF lists, and isotropic Gaussian; Recall@10):
 
-### 7.3 Isotropic Embeddings — $N = 100{,}000$, $D = 256$, `cand_k = 256`
+| Scale (`cand_k`) | Method | B/vec | Anisotropic | Clustered (100c) | Isotropic | p50 (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| 100k (`256`) | 1-bit RaBitQ Packed (orth-cen) | 40 | 0.410 | 0.370 | 0.264 | 0.395 |
+| 100k (`256`) | 1-bit PCA-8 Subspace RaBitQ | 52 | 0.622 | 0.410 | 0.284 | 0.477 |
+| 100k (`256`) | 2-bit PCA-8 Subspace RaBitQ | 84 | 0.806 | 0.636 | 0.532 | 0.657 |
+| 100k (`256`) | 4-bit Split (2+2) RaBitQ (orth) | 140 | 0.892 | 0.856 | 0.838 | 0.642 |
+| 100k (`256`) | 4-bit Split (2+2) PCA-8 RaBitQ | 152 | 0.930 | 0.876 | 0.836 | 0.712 |
+| 100k (`256`) | 1-bit RaBitQ Packed + `int8` | 296 | 0.972 | 0.978 | 0.734 | 0.395 |
+| 100k (`256`) | 2-bit RaBitQ Packed + `int8` | 328 | 0.982 | 0.992 | 0.988 | 0.570 |
+| 500k (`512`) | `IVF-128 (p=16)` 4-bit Split (zero `int8`) | 148 | — | 0.904 | — | 0.793 |
+| 500k (`512`) | `IVF-128 (p=16)` 1-bit + `int8` | 304 | — | 0.978 | — | 0.536 |
+| 500k (`512`) | 2-bit RaBitQ Packed + `int8` | 328 | — | 0.978 | — | 2.640 |
 
-| Method | B/vec | R@10 | R@20 | S1@128 | Top-20 RMSE | p50 (ms) | QPS |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 1-bit FWHT-v1 Asym LUT | 32 | 0.254 | 0.242 | 0.644 | 0.1106 | 0.617 | 1,621 |
-| 1-bit RaBitQ-v3 Packed (orth-cen) | 40 | 0.264 | 0.241 | 0.640 | 0.1113 | 0.387 | 2,584 |
-| 2-bit RaBitQ-v3 Packed (orth-cen) | 72 | 0.508 | 0.516 | 0.974 | 0.0344 | 0.611 | 1,637 |
-| **4-bit Split (2+2) RaBitQ-v3 (orth)** | **140** | **0.838** | **0.840** | **0.958** | **0.0065** | **0.744** | **1,344** |
-| 1-bit RaBitQ-v3 Packed + int8 | 296 | 0.734 | 0.658 | 0.640 | 0.0004 | 0.406 | 2,463 |
-| **2-bit RaBitQ-v3 Packed + int8** | **328** | **0.988** | **0.970** | **0.974** | **0.0004** | **0.631** | **1,585** |
-
-On hardest-case isotropic vectors (no centroid or subspace structure to exploit), **4-bit Split (2+2)** (`140 B/vec`, zero `int8`) leaps from `0.508` to **`0.838` R@10** (`RMSE = 0.0065`), and **2-bit Packed + `int8`** (`328 B/vec`) reaches **`0.988` R@10** in **`0.631 ms`** (31% faster than row-major `0.910 ms`).
-
-### 7.4 Matryoshka Scaling: $D = 512$ & $D = 768$ — Anisotropic, $N = 100{,}000$
-
-| Dim | Method | B/vec | Total MB | R@10 | R@20 | S1@128 | Top-20 RMSE | p50 (ms) | QPS |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 512 | 1-bit RaBitQ-v2 (orth-cen, row-major) | 72 | 6.87 | 0.592 | 0.618 | 1.000 | 0.0193 | 0.932 | 1,073 |
-| 512 | **1-bit PCA-8 Subspace RaBitQ-v3** | **84** | **8.01** | **0.828** | **0.851** | **1.000** | **0.0049** | **0.862** | **1,160** |
-| 512 | **2-bit PCA-8 Subspace RaBitQ-v3** | **148** | **14.11** | **0.918** | **0.922** | **1.000** | **0.0022** | **1.474** | **678** |
-| 512 | **IVF-64 (p=12) 4-bit Split (zero int8)** | **277** | **26.42** | **0.954** | **0.949** | **1.000** | **0.0011** | **0.579** | **1,727** |
-| 512 | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **280** | **26.70** | **0.984** | **0.974** | **1.000** | **0.0006** | **1.599** | **625** |
-| 512 | **1-bit RaBitQ-v3 Packed + int8** | **584** | **55.69** | **0.976** | **0.974** | **1.000** | **0.0008** | **0.924** | **1,082** |
-| 512 | **IVF-64 (p=12) 1-bit + int8** | **592** | **56.46** | **0.976** | **0.973** | **1.000** | **0.0008** | **0.785** | **1,274** |
-| 768 | 1-bit RaBitQ-v2 (orth-cen, row-major) | 104 | 9.92 | 0.626 | 0.658 | 0.998 | 0.0139 | 1.314 | 761 |
-| 768 | **1-bit RaBitQ-v3 Packed (orth-cen)** | **104** | **9.92** | **0.626** | **0.658** | **0.998** | **0.0139** | **0.877** | **1,140** |
-| 768 | **1-bit PCA-8 Subspace RaBitQ-v3** | **116** | **11.06** | **0.846** | **0.877** | **1.000** | **0.0042** | **0.961** | **1,041** |
-| 768 | **2-bit PCA-8 Subspace RaBitQ-v3** | **212** | **20.22** | **0.922** | **0.932** | **1.000** | **0.0020** | **1.668** | **600** |
-| 768 | **IVF-64 (p=12) 4-bit Split (zero int8)** | **405** | **38.62** | **0.968** | **0.955** | **0.998** | **0.0011** | **0.773** | **1,294** |
-| 768 | **4-bit Split (2+2) PCA-8 RaBitQ-v3** | **408** | **38.91** | **0.974** | **0.981** | **1.000** | **0.0006** | **1.630** | **613** |
-| 768 | 1-bit RaBitQ-v2 (orth-cen) + int8 | 872 | 83.16 | 0.974 | 0.970 | 0.998 | 0.0009 | 1.322 | 756 |
-| 768 | **1-bit RaBitQ-v3 Packed + int8** | **872** | **83.16** | **0.974** | **0.970** | **0.998** | **0.0009** | **0.795** | **1,258** |
-| 768 | **IVF-64 (p=12) 1-bit + int8** | **880** | **83.92** | **0.972** | **0.966** | **0.998** | **0.0009** | **0.489** | **2,045** |
+*Note on memory accounting:* flat rows report quantized code + calibration factor + optional `int8` bytes per vector (excluding caller-owned IDs); IVF rows report `IVFRaBitQIndex.bytes_per_vector` (which includes `int64` `orig_ids` and 16-lane padding); `HadamardStore` rows report on-disk binary vector bytes (`bits` + `factors` + `proj_mu` + `lo2`/`f_fine`/`int8` + `codes` + `years` + `deleted`, excluding SQLite text/FTS storage). All latencies are serial single-query medians (`p50`) and 95th percentiles (`p95`).
 
 ---
 

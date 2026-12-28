@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import math
 import operator
@@ -543,6 +542,11 @@ class HadamardStore:
 
     @contextlib.contextmanager
     def _dir_lock(self) -> Iterator[None]:
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+
         _reject_symlink(self.lock_path)
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
         try:
@@ -560,11 +564,13 @@ class HadamardStore:
         return HADAMARD_ROTATION_V2_TAG if self.rotation_rounds >= 2 else HADAMARD_ROTATION_TAG
 
     def _nominal_bytes_per_vector(self) -> int:
-        total = self._bytes_per_code
+        total = self._bytes_per_code + 4
         if self.rabitq:
             total += 4
             if self.centroid is not None:
                 total += 4
+        if self.bits_per_dim == 4:
+            total += self._bytes_per_code + 4
         if self.store_int8:
             total += self.dim
         return total
