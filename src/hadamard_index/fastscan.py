@@ -125,7 +125,8 @@ def build_allow_bitmap(n: int, allowed_indices: Iterable[int]) -> npt.NDArray[np
     for idx in allowed_indices:
         iv = int(idx)
         if 0 <= iv < n:
-            bitmap[iv >> 3] |= np.uint8(1 << (iv & 7))
+            byte_i = iv >> 3
+            bitmap[byte_i] = int(bitmap[byte_i]) | (1 << (iv & 7))
     return bitmap
 
 
