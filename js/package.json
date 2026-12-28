@@ -1,0 +1,41 @@
+{
+  "name": "hadamard-index",
+  "version": "0.5.0",
+  "description": "WebAssembly SIMD128 1/2/4-bit Hadamard RaBitQ FastScan + int8 rerank with bitmap, bitmask, and exact date filters",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "types": "./index.d.ts"
+    },
+    "./hadamard_index.wasm": "./hadamard_index.wasm"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "hadamard_index.wasm"
+  ],
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/grub-404/hadamard-index.git",
+    "directory": "js"
+  },
+  "keywords": [
+    "vector-search",
+    "hadamard",
+    "rabitq",
+    "wasm",
+    "simd",
+    "quantization",
+    "ann"
+  ]
+}

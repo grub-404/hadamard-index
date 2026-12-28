@@ -98,6 +98,8 @@ def _compiler_spec() -> tuple[str | None, tuple[str, ...]]:
     flags: list[str] = ["-O3", "-std=c99", "-shared", "-fPIC"]
     if os.environ.get("HADAMARD_PORTABLE") != "1":
         flags.append(_native_arch_flag())
+    elif platform.machine().lower() in ("x86_64", "amd64"):
+        flags.append("-mssse3")
     if not sys.platform.startswith("win"):
         flags.append("-fstack-protector-strong")
     return cc, tuple(flags)
@@ -299,6 +301,36 @@ def _bind_abi(lib: Any) -> None:
         p,
     ]
     lib.rabitq_search_packed_topk.restype = sz
+
+    lib.rabitq_search_packed_filtered_topk.argtypes = [
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        p,
+        sz,
+        sz,
+        ci,
+        p,
+        p,
+        p,
+        sz,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ci,
+        sz,
+        sz,
+        p,
+        p,
+        p,
+    ]
+    lib.rabitq_search_packed_filtered_topk.restype = sz
 
     lib.rabitq_ivf_search_topk.argtypes = [
         p,

@@ -207,6 +207,8 @@ class HadamardStore:
         self.meta_path = self.root / "meta.json"
         self.codes_path = self.root / "codes.bin"
         self.years_path = self.root / "years.bin"
+        self.type_bits_path = self.root / "type_bits.bin"
+        self.dates_path = self.root / "dates.bin"
         self.factors_path = self.root / "factors.bin"
         self.proj_mu_path = self.root / "proj_mu.bin"
         self.centroid_path = self.root / "centroid.bin"
@@ -237,6 +239,8 @@ class HadamardStore:
             self.meta_path,
             self.codes_path,
             self.years_path,
+            self.type_bits_path,
+            self.dates_path,
             self.factors_path,
             self.proj_mu_path,
             self.centroid_path,
@@ -265,6 +269,8 @@ class HadamardStore:
         self.f_fine: npt.NDArray[np.float32] | None = None
         self.codes: npt.NDArray[np.uint8] = np.empty(0, dtype=np.uint8)
         self.years: npt.NDArray[np.int16] = np.empty(0, dtype=np.int16)
+        self.type_bits: npt.NDArray[np.uint32] | None = None
+        self.dates: npt.NDArray[np.int32] | None = None
         self.deleted: npt.NDArray[np.uint8] = np.empty(0, dtype=np.uint8)
         self._packed_codes: npt.NDArray[np.uint8] | None = None
         self._scratch: npt.NDArray[np.uint16] = np.empty(0, dtype=np.uint16)
@@ -538,6 +544,10 @@ class HadamardStore:
         if self.bits_per_dim == 4:
             layout.append((self.lo2_path, self._bytes_per_code))
             layout.append((self.f_fine_path, 4))
+        if self.type_bits_path.is_file():
+            layout.append((self.type_bits_path, 4))
+        if self.dates_path.is_file():
+            layout.append((self.dates_path, 4))
         return layout
 
     @contextlib.contextmanager
@@ -650,6 +660,8 @@ class HadamardStore:
                 self.int8,
                 self.codes,
                 self.years,
+                self.type_bits,
+                self.dates,
                 self.lo2_codes,
                 self.f_fine,
                 self.deleted,
@@ -671,6 +683,8 @@ class HadamardStore:
             self.bits = np.empty((0, bpv), dtype=np.uint8)
             self.codes = np.empty(0, dtype=np.uint8)
             self.years = np.empty(0, dtype=np.int16)
+            self.type_bits = np.empty(0, dtype=np.uint32) if self.type_bits_path.is_file() else None
+            self.dates = np.empty(0, dtype=np.int32) if self.dates_path.is_file() else None
             self.factors = np.empty(0, dtype=np.float32) if self.rabitq else None
             self.proj_mu = np.empty(0, dtype=np.float32) if (self.rabitq and self.centroid is not None) else None
             self.int8 = np.empty((0, self.dim), dtype=np.int8) if self.store_int8 else None
@@ -683,6 +697,14 @@ class HadamardStore:
             self.bits = np.memmap(self.bits_path, dtype=np.uint8, mode="r", shape=(n, bpv))
             self.codes = np.memmap(self.codes_path, dtype=np.uint8, mode="r", shape=(n,))
             self.years = np.memmap(self.years_path, dtype=np.int16, mode="r", shape=(n,))
+            self.type_bits = (
+                np.memmap(self.type_bits_path, dtype=np.uint32, mode="r", shape=(n,))
+                if self.type_bits_path.is_file()
+                else None
+            )
+            self.dates = (
+                np.memmap(self.dates_path, dtype=np.int32, mode="r", shape=(n,)) if self.dates_path.is_file() else None
+            )
             self.factors = np.memmap(self.factors_path, dtype=np.float32, mode="r", shape=(n,)) if self.rabitq else None
             self.proj_mu = (
                 np.memmap(self.proj_mu_path, dtype=np.float32, mode="r", shape=(n,))
@@ -724,6 +746,8 @@ class HadamardStore:
                 self.int8,
                 self.codes,
                 self.years,
+                self.type_bits,
+                self.dates,
                 self.lo2_codes,
                 self.f_fine,
                 self.deleted,
@@ -736,6 +760,8 @@ class HadamardStore:
             self.f_fine = None
             self.codes = np.empty(0, dtype=np.uint8)
             self.years = np.empty(0, dtype=np.int16)
+            self.type_bits = None
+            self.dates = None
             self.deleted = np.empty(0, dtype=np.uint8)
             self._packed_codes = None
             self._scratch = np.empty(0, dtype=np.uint16)
@@ -760,6 +786,8 @@ class HadamardStore:
         metadata: Sequence[dict[str, Any] | None] | None = None,
         codes: Sequence[int] | None = None,
         years: Sequence[int] | None = None,
+        type_bits: Sequence[int] | None = None,
+        dates: Sequence[int] | None = None,
         on_duplicate: Literal["skip", "update", "error"] = "skip",
     ) -> int:
         self._ensure_open()
@@ -783,12 +811,24 @@ class HadamardStore:
             ("metadata", metadata),
             ("codes", codes),
             ("years", years),
+            ("type_bits", type_bits),
+            ("dates", dates),
         ):
             if opt_seq is not None and len(opt_seq) != m:
                 raise ValueError(f"{opt_name} length {len(opt_seq)} != doc_ids length {m}")
 
         code_vals = [_checked_int(c, 0, 255, "code", "uint8") for c in codes] if codes is not None else [0] * m
         year_vals = [_checked_int(y, -32768, 32767, "year", "int16") for y in years] if years is not None else [0] * m
+        type_bit_vals = (
+            [_checked_int(t, 0, 0xFFFFFFFF, "type_bits", "uint32") for t in type_bits]
+            if type_bits is not None
+            else [0] * m
+        )
+        date_vals = (
+            [_checked_int(d, -2147483648, 2147483647, "dates", "int32") for d in dates]
+            if dates is not None
+            else [0] * m
+        )
         str_ids = [str(d) for d in doc_ids]
 
         with self._dir_lock(), self._lock:
@@ -820,6 +860,17 @@ class HadamardStore:
             files = self._encode_files(keep_vecs)
             files[self.codes_path] = np.asarray([code_vals[i] for i in keep], dtype=np.uint8).tobytes()
             files[self.years_path] = np.asarray([year_vals[i] for i in keep], dtype=np.int16).tobytes()
+            created_sidecars: list[Path] = []
+            if type_bits is not None or self.type_bits_path.is_file():
+                if not self.type_bits_path.is_file():
+                    _atomic_write_bytes(self.type_bits_path, bytes(base * 4))
+                    created_sidecars.append(self.type_bits_path)
+                files[self.type_bits_path] = np.asarray([type_bit_vals[i] for i in keep], dtype=np.uint32).tobytes()
+            if dates is not None or self.dates_path.is_file():
+                if not self.dates_path.is_file():
+                    _atomic_write_bytes(self.dates_path, bytes(base * 4))
+                    created_sidecars.append(self.dates_path)
+                files[self.dates_path] = np.asarray([date_vals[i] for i in keep], dtype=np.int32).tobytes()
             files[self.deleted_path] = bytes(k)
             rows = [
                 (
@@ -847,6 +898,9 @@ class HadamardStore:
                 for p, sz in sizes_before.items():
                     with contextlib.suppress(OSError, ValueError):
                         _truncate_nofollow(p, sz)
+                for p in created_sidecars:
+                    with contextlib.suppress(OSError):
+                        p.unlink(missing_ok=True)
                 with contextlib.suppress(OSError, ValueError):
                     self._pwrite_flags(tomb_prev)
                 raise
@@ -920,7 +974,19 @@ class HadamardStore:
             self._reload_unlocked()
             return len(found)
 
-    def _matches_filters(self, idx: int, filter_code: int, min_year: int, max_year: int) -> bool:
+    def _matches_filters(
+        self,
+        idx: int,
+        filter_code: int,
+        min_year: int,
+        max_year: int,
+        allow_bitmap: npt.NDArray[np.uint8] | None = None,
+        type_mask: int = 0,
+        min_date: int = 0,
+        max_date: int = 0,
+    ) -> bool:
+        if allow_bitmap is not None and ((int(allow_bitmap[idx >> 3]) >> (idx & 7)) & 1) == 0:
+            return False
         if filter_code != -1:
             if filter_code < -3 or filter_code >= 256:
                 return False
@@ -938,6 +1004,18 @@ class HadamardStore:
             if min_year > 0 and y < min_year:
                 return False
             if max_year > 0 and y > max_year:
+                return False
+        if type_mask != 0 and (self.type_bits is None or (int(self.type_bits[idx]) & type_mask) == 0):
+            return False
+        if min_date != 0 or max_date != 0:
+            if self.dates is None:
+                return False
+            d = int(self.dates[idx])
+            if d == 0:
+                return False
+            if min_date != 0 and d < min_date:
+                return False
+            if max_date != 0 and d > max_date:
                 return False
         return True
 
@@ -1007,12 +1085,24 @@ class HadamardStore:
         filter_code: int,
         min_year: int,
         max_year: int,
+        allow_bitmap: npt.NDArray[np.uint8] | None = None,
+        type_mask: int = 0,
+        min_date: int = 0,
+        max_date: int = 0,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
         filter_codes = self.codes if filter_code != -1 else None
         years = self.years if (min_year > 0 or max_year > 0) else None
-        if self._packed_codes is not None and self._packed_fastscan and self.rabitq:
+        has_general = allow_bitmap is not None or type_mask != 0 or min_date != 0 or max_date != 0
+        if (self._packed_codes is not None and self._packed_fastscan and self.rabitq) or has_general:
+            packed = (
+                self._packed_codes
+                if self._packed_codes is not None
+                else np.ascontiguousarray(
+                    fastscan_pack_blocks(np.ascontiguousarray(self.bits), use_native=True), dtype=np.uint8
+                ).reshape(-1)
+            )
             return rabitq_search_packed_topk(
-                self._packed_codes,
+                packed,
                 self.n,
                 q_slice,
                 want_c,
@@ -1030,6 +1120,12 @@ class HadamardStore:
                 years=years,
                 min_year=min_year,
                 max_year=max_year,
+                allow_bitmap=allow_bitmap,
+                type_bits=self.type_bits if type_mask != 0 else None,
+                type_mask=type_mask,
+                dates=self.dates if (min_date != 0 or max_date != 0) else None,
+                min_date=min_date,
+                max_date=max_date,
                 hadamard=self.rotation_rounds,
                 seed=self.rotation_seed,
                 scratch=self._scratch,
@@ -1078,6 +1174,10 @@ class HadamardStore:
         filter_code: int = -1,
         min_year: int = 0,
         max_year: int = 0,
+        allow_bitmap: npt.NDArray[np.uint8] | None = None,
+        type_mask: int = 0,
+        min_date: int = 0,
+        max_date: int = 0,
         cand_k: int = 256,
     ) -> list[dict[str, Any]]:
         self._ensure_open()
@@ -1095,11 +1195,24 @@ class HadamardStore:
             raise ValueError("q_vec must contain only finite float32 values")
         if min_year < 0 or max_year < 0:
             raise ValueError("min_year and max_year must be non-negative")
+        t_mask = _checked_int(type_mask, 0, 0xFFFFFFFF, "type_mask", "uint32")
+        d_min = _checked_int(min_date, -2147483648, 2147483647, "min_date", "int32")
+        d_max = _checked_int(max_date, -2147483648, 2147483647, "max_date", "int32")
 
         with self._lock:
             self._ensure_open()
             if self.n == 0 or top_k <= 0:
                 return []
+            if t_mask != 0 and self.type_bits is None:
+                return []
+            if (d_min != 0 or d_max != 0) and self.dates is None:
+                return []
+            bmp_c: npt.NDArray[np.uint8] | None = None
+            if allow_bitmap is not None:
+                bmp_c = np.ascontiguousarray(allow_bitmap, dtype=np.uint8).reshape(-1)
+                req_bmp = (self.n + 7) // 8
+                if bmp_c.size < req_bmp:
+                    raise ValueError(f"allow_bitmap size {bmp_c.size} < required {req_bmp}")
             n_live = self.n - self._n_deleted
             if n_live <= 0:
                 return []
@@ -1108,7 +1221,9 @@ class HadamardStore:
             if self._n_deleted > 0:
                 want_c = min(self.n, (want_c * self.n + n_live - 1) // n_live)
                 want_out = min(self.n, (want_out * self.n + n_live - 1) // n_live)
-            idxs, coss = self._vector_topk(q_slice, want_c, want_out, filter_code, min_year, max_year)
+            idxs, coss = self._vector_topk(
+                q_slice, want_c, want_out, filter_code, min_year, max_year, bmp_c, t_mask, d_min, d_max
+            )
             alive = self.deleted[idxs] == 0 if idxs.size else np.empty(0, dtype=np.bool_)
             scores: dict[int, float] = {}
             vec_rank: dict[int, int] = {}
@@ -1129,7 +1244,9 @@ class HadamardStore:
                         for ri in fts_hits:
                             if not (0 <= ri < self.n) or int(self.deleted[ri]) != 0:
                                 continue
-                            if not self._matches_filters(ri, filter_code, min_year, max_year):
+                            if not self._matches_filters(
+                                ri, filter_code, min_year, max_year, bmp_c, t_mask, d_min, d_max
+                            ):
                                 continue
                             filtered_rank += 1
                             fts_rank[ri] = filtered_rank
@@ -1170,7 +1287,7 @@ class HadamardStore:
                         parsed_meta = {}
                 except (ValueError, TypeError):
                     parsed_meta = {}
-                hit = {
+                hit: dict[str, Any] = {
                     "doc_id": str(did),
                     "code": int(code),
                     "year": int(year),
@@ -1180,6 +1297,10 @@ class HadamardStore:
                     "vec_cos": round(vec_cos, 4),
                     "score": round(final_score, 6 if fusion == "rrf" else 4),
                 }
+                if self.type_bits is not None:
+                    hit["type_bits"] = int(self.type_bits[i])
+                if self.dates is not None:
+                    hit["date"] = int(self.dates[i])
                 hits.append((final_score, i, hit))
         hits.sort(key=lambda t: (-t[0], t[1]))
         return [h[2] for h in hits[:top_k]]

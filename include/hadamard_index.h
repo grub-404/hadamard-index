@@ -136,6 +136,35 @@ size_t rabitq_search_packed_topk(
     uint16_t *scratch
 );
 
+size_t rabitq_search_packed_filtered_topk(
+    const uint8_t *packed_codes,
+    const float *factors,
+    const float *proj_mu,
+    const int16_t *subspace_q14,
+    const uint8_t *lo2_codes,
+    const float *f_fine,
+    const int8_t *int8_vecs,
+    const uint8_t *allow_bitmap,
+    const uint32_t *type_bits,
+    const int32_t *dates,
+    size_t n,
+    size_t dim,
+    int bits_per_dim,
+    const float *query_f32,
+    const float *centroid,
+    const float *basis_u,
+    size_t rank,
+    uint32_t type_mask,
+    int32_t min_date,
+    int32_t max_date,
+    int use_hadamard,
+    size_t cand_k,
+    size_t out_k,
+    int64_t *out_idx,
+    float *out_score,
+    uint16_t *scratch
+);
+
 size_t rabitq_ivf_search_topk(
     const float *centroids,
     size_t n_lists,

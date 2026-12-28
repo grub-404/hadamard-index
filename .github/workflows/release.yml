@@ -14,18 +14,10 @@ on:
 permissions: {}
 
 jobs:
-  build-wheels:
-    name: Build prebuilt wheel (${{ matrix.os }}, ${{ matrix.arch }})
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - os: macos-latest
-            arch: arm64
-          - os: ubuntu-latest
-            arch: x86_64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  build-wheel-macos:
+    name: Build prebuilt wheel (macos-15, arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -53,38 +45,24 @@ jobs:
           print(f"Verified release version: {pkg_ver}")
           PY
 
-      - name: Build platform wheel with prebuilt native library
+      - name: Build py3-none macOS arm64 wheel with prebuilt native library
         env:
           HADAMARD_BUILD_EXT: "1"
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir dist
 
-      - name: Tag Linux wheel as manylinux via auditwheel
-        if: runner.os == 'Linux'
-        run: |
-          python -m pip install auditwheel patchelf
-          auditwheel repair dist/*.whl -w dist_repaired
-          rm -f dist/*.whl
-          mv dist_repaired/*.whl dist/
-          rmdir dist_repaired
-
-      - name: Smoke-test prebuilt wheel without runtime compilation
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+      - name: Smoke-test prebuilt macOS wheel without runtime compilation
         run: |
           python - <<'PY'
-          import glob, os, platform, sys, zipfile
+          import glob, os, zipfile
           wheels = glob.glob("dist/*.whl")
           assert len(wheels) == 1, wheels
           name = os.path.basename(wheels[0])
-          assert not name.endswith("-none-any.whl"), f"wheel is not platform-specific: {name}"
+          assert "-py3-none-macosx_" in name and "arm64" in name, name
           with zipfile.ZipFile(wheels[0]) as zf:
-              assert any(n.startswith("hadamard_index/_libhadamard_index") for n in zf.namelist()), "prebuilt lib missing from wheel"
-          arch = platform.machine().lower()
-          expected = os.environ["EXPECTED_ARCH"]
-          assert arch in (expected, {"arm64": "aarch64"}.get(expected, expected)), f"runner arch {arch} != {expected}"
-          print(f"Built {name} for {sys.platform}/{arch}")
+              assert "hadamard_index/_libhadamard_index.dylib" in zf.namelist()
+          print(f"Verified wheel: {name}")
           PY
           python -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install --upgrade pip
@@ -97,13 +75,87 @@ jobs:
           from hadamard_index import _native
           assert _native._PACKAGED_LIB.is_file(), "packaged native library not installed with wheel"
           assert hi.native_scan_available(), "prebuilt native library failed to load from wheel"
-          print("Prebuilt native library loaded with no compiler on PATH")
+          print("Prebuilt macOS native library loaded with no compiler on PATH")
           PY
 
-      - name: Upload wheel artifact
+      - name: Upload macOS wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-wheel-${{ matrix.os }}-${{ matrix.arch }}
+          name: dist-wheel-macos-arm64
+          path: dist/*.whl
+          retention-days: 7
+
+  build-wheel-linux:
+    name: Build prebuilt wheel (manylinux_2_28, x86_64 SSSE3)
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify git ref matches pyproject.toml version
+        env:
+          GITHUB_REF_FULL: ${{ github.ref }}
+        run: |
+          /opt/python/cp312-cp312/bin/python - <<'PY'
+          import os, tomllib
+          ref = os.environ["GITHUB_REF_FULL"]
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref[len("refs/tags/v"):]
+              if tag_ver != pkg_ver:
+                  raise SystemExit(f"Tag version {tag_ver!r} != pyproject.toml version {pkg_ver!r}")
+          print(f"Verified release version: {pkg_ver}")
+          PY
+
+      - name: Build and audit py3-none manylinux_2_28_x86_64 wheel
+        env:
+          HADAMARD_BUILD_EXT: "1"
+        run: |
+          /opt/python/cp312-cp312/bin/python -m pip install --upgrade pip build
+          /opt/python/cp312-cp312/bin/python -m build --wheel --outdir dist_raw
+          auditwheel repair --plat manylinux_2_28_x86_64 dist_raw/*.whl -w dist
+          rm -rf dist_raw
+
+      - name: Smoke-test prebuilt manylinux wheel without runtime compilation
+        run: |
+          /opt/python/cp312-cp312/bin/python - <<'PY'
+          import glob, os, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          name = os.path.basename(wheels[0])
+          assert "-py3-none-manylinux_2_28_x86_64.whl" in name, name
+          with zipfile.ZipFile(wheels[0]) as zf:
+              assert "hadamard_index/_libhadamard_index.so" in zf.namelist()
+          print(f"Verified wheel: {name}")
+          PY
+          for py in /opt/python/cp311-cp311/bin/python /opt/python/cp312-cp312/bin/python; do
+            rm -rf /tmp/smoke-venv
+            "$py" -m venv /tmp/smoke-venv
+            /tmp/smoke-venv/bin/pip install --upgrade pip
+            /tmp/smoke-venv/bin/pip install dist/*.whl
+            (cd /tmp && /tmp/smoke-venv/bin/python - <<'PY'
+          import shutil
+          shutil.which = lambda *_args, **_kwargs: None
+          import hadamard_index as hi
+          from hadamard_index import _native
+          assert _native._PACKAGED_LIB.is_file()
+          assert hi.native_scan_available()
+          print("Prebuilt Linux native library loaded with no compiler on PATH")
+          PY
+            )
+          done
+
+      - name: Upload Linux wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-wheel-linux-x86_64
           path: dist/*.whl
           retention-days: 7
 
@@ -150,9 +202,55 @@ jobs:
           path: dist/*.tar.gz
           retention-days: 7
 
+  build-wasm:
+    name: Build and verify WebAssembly SIMD128 binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify js/package.json matches pyproject.toml version
+        env:
+          GITHUB_REF_FULL: ${{ github.ref }}
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          ref = os.environ["GITHUB_REF_FULL"]
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          with open("js/package.json", "r", encoding="utf-8") as f:
+              js_ver = json.load(f)["version"]
+          if js_ver != pkg_ver:
+              raise SystemExit(f"js/package.json version {js_ver!r} != pyproject.toml version {pkg_ver!r}")
+          if ref.startswith("refs/tags/v") and ref[len("refs/tags/v"):] != pkg_ver:
+              raise SystemExit(f"Tag ref {ref!r} != version {pkg_ver!r}")
+          print(f"Verified JS/WASM version: {js_ver}")
+          PY
+
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Build and test WebAssembly SIMD128 kernel
+        run: |
+          make wasm
+          node --test js/test.mjs
+          mkdir -p dist
+          cp js/hadamard_index.wasm dist/hadamard_index.wasm
+
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-wasm
+          path: dist/hadamard_index.wasm
+          retention-days: 7
+
   attest:
     name: Collect distributions, generate checksums, and attest SLSA provenance
-    needs: [build-wheels, build-sdist]
+    needs: [build-wheel-macos, build-wheel-linux, build-sdist, build-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -169,7 +267,7 @@ jobs:
 
       - name: Generate SHA-256 checksums
         working-directory: dist
-        run: sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+        run: sha256sum *.whl *.tar.gz *.wasm > SHA256SUMS.txt
 
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -177,6 +275,7 @@ jobs:
           subject-path: |
             dist/*.whl
             dist/*.tar.gz
+            dist/*.wasm
 
       - name: Upload release distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -210,7 +309,7 @@ jobs:
             echo "::error::GitHub release $TAG_NAME already exists; refusing to overwrite its assets."
             exit 1
           fi
-          gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
+          gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/*.wasm dist/SHA256SUMS.txt \
             -R "$REPO" \
             --title "hadamard-index $TAG_NAME" \
             --generate-notes
@@ -236,8 +335,8 @@ jobs:
           name: release-dists
           path: dist
 
-      - name: Remove non-distribution checksum file before PyPI upload
-        run: rm -f dist/SHA256SUMS.txt
+      - name: Remove non-Python assets before PyPI upload
+        run: rm -f dist/SHA256SUMS.txt dist/*.wasm
 
       - name: Publish distributions via PyPI Trusted Publishing (PEP 740 attestations)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

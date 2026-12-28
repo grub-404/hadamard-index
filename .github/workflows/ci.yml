@@ -11,11 +11,16 @@ permissions:
 
 jobs:
   test:
-    timeout-minutes: 15
+    name: test (${{ matrix.label }})
+    timeout-minutes: 30
     strategy:
       matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - label: macos-latest
+            runner: macos-15
+          - label: ubuntu-latest
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,7 +32,11 @@ jobs:
         run: make lib
       - name: Run C99 ASan + UBSan adversarial security harness
         run: |
-          cc -O1 -g -std=c99 -Wall -Wextra -Werror -Wshadow -Wformat=2 -fno-strict-overflow \
+          EXTRA_SIMD=""
+          if [ "$(uname -m)" = "x86_64" ]; then
+            EXTRA_SIMD="-mssse3"
+          fi
+          cc -O1 -g -std=c99 $EXTRA_SIMD -Wall -Wextra -Werror -Wshadow -Wformat=2 -fno-strict-overflow \
             -fsanitize=address,undefined -fno-omit-frame-pointer \
             tests/asan_fuzz.c src/hadamard_index/_fastscan.c -Iinclude -o /tmp/hadamard_asan_fuzz -lm
           /tmp/hadamard_asan_fuzz
@@ -41,3 +50,17 @@ jobs:
         run: ruff check . && ruff format --check .
       - name: Type check (mypy --strict)
         run: MYPYPATH=src mypy --strict src tests benchmarks
+
+  wasm:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install clang and lld for wasm32-simd128
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Build WebAssembly SIMD128 kernel
+        run: make wasm && ls -lh js/hadamard_index.wasm
+      - name: Run Node.js WebAssembly SIMD128 test suite
+        run: node --version && node --test js/test.mjs
