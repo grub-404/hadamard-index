@@ -1,13 +1,20 @@
-UNAME := $(shell uname -s)
-ifeq ($(UNAME),Darwin)
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S),Darwin)
   EXT := dylib
-  ARCH_FLAG := -mcpu=native
 else
   EXT := so
+endif
+
+ifeq ($(UNAME_S)$(UNAME_M),Darwinarm64)
+  ARCH_FLAG := -mcpu=native
+else
   ARCH_FLAG := -march=native
 endif
 
-CFLAGS ?= -O3 -std=c99 -Wall -Wextra -Werror -Wshadow -Wformat=2 -fno-strict-overflow -fstack-protector-strong -shared -fPIC $(ARCH_FLAG)
+WARN_FLAGS := -Wall -Wextra -Werror -Wshadow -Wformat=2 -fno-strict-overflow
+
+CFLAGS ?= -O3 -std=c99 $(WARN_FLAGS) -fstack-protector-strong -shared -fPIC $(ARCH_FLAG)
 
 .PHONY: lib clean
 
