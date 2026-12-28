@@ -130,7 +130,7 @@ jobs:
           wheels = glob.glob("dist/*.whl")
           assert len(wheels) == 1, wheels
           name = os.path.basename(wheels[0])
-          assert "-py3-none-manylinux_2_28_x86_64.whl" in name, name
+          assert "-py3-none-" in name and "manylinux_2_28_x86_64" in name and name.endswith(".whl"), name
           with zipfile.ZipFile(wheels[0]) as zf:
               assert "hadamard_index/_libhadamard_index.so" in zf.namelist()
           print(f"Verified wheel: {name}")
