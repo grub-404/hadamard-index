@@ -126,6 +126,17 @@ def _decode_code_dot_numpy(
     return (LLOYD2_LEVELS[q_idx] @ q_rot).astype(np.float32, copy=False)
 
 
+def _code_filter_mask(filter_codes: npt.NDArray[np.uint8], filter_mode: int) -> npt.NDArray[np.bool_]:
+    mask: npt.NDArray[np.bool_]
+    if filter_mode == -2:
+        mask = (filter_codes == 0) | (filter_codes == 6)
+    elif filter_mode == -3:
+        mask = filter_codes < 7
+    else:
+        mask = filter_codes == filter_mode
+    return mask
+
+
 def hamming_search_topk(
     bits: npt.NDArray[np.uint8] | npt.NDArray[np.uint16],
     q_vec: npt.NDArray[np.float32],
@@ -143,6 +154,9 @@ def hamming_search_topk(
     bits_u8 = np.ascontiguousarray(bits).view(np.uint8)
     n = int(bits.shape[0])
     if n == 0 or out_k <= 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.uint16)
+    filtering = filter_codes is not None and filter_mode != -1
+    if filtering and (filter_mode < -3 or filter_mode >= 256):
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.uint16)
     if bits_u8.size < n * 32:
         raise ValueError(f"bits buffer too small: {bits_u8.size} bytes < {n * 32}")
@@ -195,8 +209,8 @@ def hamming_search_topk(
     bits_u16 = bits_u8.reshape(n, 32).view(np.uint16)
     q_u16 = q_u8.view(np.uint16)
     pool = (
-        np.flatnonzero(filter_codes == filter_mode)
-        if filter_codes is not None and filter_mode != -1
+        np.flatnonzero(_code_filter_mask(filter_codes, filter_mode))
+        if filter_codes is not None and filtering
         else np.arange(n, dtype=np.int64)
     )
     if len(pool) == 0:
@@ -235,6 +249,8 @@ def rabitq_search_topk(
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2):
         raise ValueError(f"bits_per_dim must be 1 or 2, got {bits_per_dim}")
+    if centroid is not None and proj_mu is None:
+        raise ValueError("centroid requires proj_mu")
     resolved_seed = resolve_rotation_seed(seed)
     n = int(codes.shape[0])
     if n == 0 or cand_k <= 0 or out_k <= 0:
@@ -317,12 +333,7 @@ def rabitq_search_topk(
 
     mask = np.ones(n, dtype=np.bool_)
     if filter_codes is not None and filter_mode != -1:
-        if filter_mode == -2:
-            mask &= (filter_codes == 0) | (filter_codes == 6)
-        elif filter_mode == -3:
-            mask &= filter_codes < 7
-        else:
-            mask &= filter_codes == filter_mode
+        mask &= _code_filter_mask(filter_codes, filter_mode)
     if years is not None and (min_year > 0 or max_year > 0):
         mask &= years > 0
         if min_year > 0:
@@ -403,6 +414,8 @@ def rabitq_search_packed_topk(
         raise ValueError(f"Unsupported dimension {dim}; expected one of {SUPPORTED_DIMS}")
     if bits_per_dim not in (1, 2, 4):
         raise ValueError(f"bits_per_dim must be 1, 2, or 4, got {bits_per_dim}")
+    if centroid is not None and proj_mu is None:
+        raise ValueError("centroid requires proj_mu")
     resolved_seed = resolve_rotation_seed(seed)
     if n <= 0 or cand_k <= 0 or out_k <= 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
@@ -415,6 +428,7 @@ def rabitq_search_packed_topk(
     req_packed = n_blocks * bpv * 16
     if packed_c.size < req_packed:
         raise ValueError(f"packed_codes size {packed_c.size} < required {req_packed}")
+    packed_c = packed_c[:req_packed]
     q_arr = np.asarray(q_vec, dtype=np.float32).reshape(-1)
     if q_arr.size < dim:
         raise ValueError(f"q_vec length {q_arr.size} < dim {dim}")

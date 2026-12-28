@@ -3,7 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ext = process.platform === "darwin" ? ".dylib" : ".so";
+const SHARED_EXT = { darwin: ".dylib", win32: ".dll" };
+const ext = SHARED_EXT[process.platform] ?? ".so";
 const libPath = path.resolve(__dirname, "..", `libhadamard_index${ext}`);
 const lib = koffi.load(libPath);
 

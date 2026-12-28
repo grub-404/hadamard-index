@@ -19,6 +19,33 @@ DEFAULT_ROTATION_SEED = 0x484144414D415244
 _C_SRC = Path(__file__).resolve().parent / "_fastscan.c"
 _LIB_CACHE: dict[Path, Any] = {}
 _LIB_LOCK = threading.Lock()
+_FAILED = object()
+_FAILED_BUILDS: dict[tuple[Path, str], object] = {}
+_NATIVE_FLAGS = ("-march=native", "-mcpu=native")
+
+
+def _host_cpu_identity() -> str:
+    try:
+        if sys.platform == "darwin":
+            proc = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+        if sys.platform.startswith("linux"):
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("model name"):
+                        return line.partition(":")[2].strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ""
+
+
+_HOST_CPU = _host_cpu_identity()
 
 
 def resolve_rotation_seed(seed: int | None) -> int:
@@ -38,9 +65,6 @@ def resolve_rotation_seed(seed: int | None) -> int:
 def scoped_native_seed(lib: Any, seed: int | None) -> Iterator[None]:
 
     resolved = resolve_rotation_seed(seed)
-    if resolved == DEFAULT_ROTATION_SEED:
-        yield
-        return
     prev = int(lib.hadamard_set_thread_seed(resolved))
     try:
         yield
@@ -60,13 +84,35 @@ def _shared_ext() -> str:
     return ".so"
 
 
+_PACKAGED_LIB = Path(__file__).resolve().parent / f"_libhadamard_index{_shared_ext()}"
+
+
+def _native_arch_flag() -> str:
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return "-mcpu=native"
+    return "-march=native"
+
+
 def _compiler_spec() -> tuple[str | None, tuple[str, ...]]:
     cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
-    arch_flag = "-mcpu=native" if sys.platform == "darwin" else "-march=native"
-    flags: list[str] = ["-O3", "-std=c99", "-shared", "-fPIC", arch_flag]
+    flags: list[str] = ["-O3", "-std=c99", "-shared", "-fPIC"]
+    if os.environ.get("HADAMARD_PORTABLE") != "1":
+        flags.append(_native_arch_flag())
     if not sys.platform.startswith("win"):
         flags.append("-fstack-protector-strong")
     return cc, tuple(flags)
+
+
+def _source_digest(cc: str, flags: tuple[str, ...]) -> str:
+    parts = [
+        _C_SRC.read_bytes(),
+        cc.encode(),
+        " ".join(flags).encode(),
+        f"{sys.platform}:{platform.machine()}".encode(),
+    ]
+    if any(flag in _NATIVE_FLAGS for flag in flags):
+        parts.append(_HOST_CPU.encode())
+    return hashlib.sha256(b"\0".join(parts)).hexdigest()[:16]
 
 
 def _is_safe_cache_dir(cdir: Path) -> bool:
@@ -114,6 +160,17 @@ def _is_safe_lib_file(path: Path, expected_sha256: str | None = None) -> bool:
     return True
 
 
+def _is_safe_packaged_lib(path: Path) -> bool:
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    return not (os.name == "posix" and (st.st_mode & 0o022) != 0)
+
+
 def _read_hash_sidecar(hash_path: Path) -> str | None:
     try:
         st = os.lstat(hash_path)
@@ -127,6 +184,28 @@ def _read_hash_sidecar(hash_path: Path) -> str | None:
     except OSError:
         return None
     return None
+
+
+@contextlib.contextmanager
+def _dir_lock(cdir: Path, digest: str) -> Iterator[None]:
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    fd = os.open(
+        cdir / f".hadamard-{digest}.lock",
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _bind_abi(lib: Any) -> None:
@@ -269,7 +348,104 @@ def _bind_abi(lib: Any) -> None:
     lib.search_topk_u64_i8.restype = sz
 
 
+def _open_lib(path: Path) -> Any | None:
+    try:
+        lib = ctypes.CDLL(str(path))
+        _bind_abi(lib)
+    except (OSError, AttributeError):
+        return None
+    return lib
+
+
+def _compile_into(
+    cc: str,
+    flags: tuple[str, ...],
+    cdir: Path,
+    digest: str,
+    ext: str,
+    lib_path: Path,
+    hash_path: Path,
+) -> str | None:
+    tmp_lib: Path | None = None
+    tmp_hash: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".hadamard-{digest}-", suffix=ext, dir=cdir)
+        os.close(fd)
+        tmp_lib = Path(tmp_name)
+        proc = subprocess.run(
+            [cc, *flags, str(_C_SRC), "-o", str(tmp_lib), "-lm"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not tmp_lib.is_file() or tmp_lib.is_symlink():
+            return None
+        if os.name == "posix":
+            os.chmod(tmp_lib, 0o700)
+        bin_sha = hashlib.sha256(tmp_lib.read_bytes()).hexdigest()
+        hfd, htmp_name = tempfile.mkstemp(prefix=f".hadamard-{digest}-", suffix=".sha256", dir=cdir)
+        tmp_hash = Path(htmp_name)
+        with os.fdopen(hfd, "w", encoding="utf-8") as hf:
+            hf.write(bin_sha + "\n")
+            hf.flush()
+            os.fsync(hf.fileno())
+        if os.name == "posix":
+            os.chmod(tmp_hash, 0o600)
+        tmp_lib.replace(lib_path)
+        tmp_hash.replace(hash_path)
+        return bin_sha
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        for stale in (tmp_lib, tmp_hash):
+            if stale is not None:
+                with contextlib.suppress(OSError):
+                    stale.unlink(missing_ok=True)
+
+
+def _build_or_reuse(cc: str, flags: tuple[str, ...], cdir: Path, digest: str, ext: str) -> Path | None:
+    lib_path = cdir / f"libhadamard_fastscan-{digest}{ext}"
+    hash_path = cdir / f"libhadamard_fastscan-{digest}.sha256"
+    expected = _read_hash_sidecar(hash_path)
+    if expected is None or not _is_safe_lib_file(lib_path, expected):
+        expected = _compile_into(cc, flags, cdir, digest, ext, lib_path, hash_path)
+        if expected is None:
+            return None
+    if not _is_safe_lib_file(lib_path, expected):
+        return None
+    return lib_path
+
+
+def _load_from_cache_dir(cc: str, flags: tuple[str, ...], cdir: Path, digest: str) -> Any | None:
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(cdir, 0o700)
+        if not _is_safe_cache_dir(cdir):
+            return None
+        with _dir_lock(cdir, digest):
+            lib_path = _build_or_reuse(cc, flags, cdir, digest, _shared_ext())
+            if lib_path is None:
+                return None
+            return _open_lib(lib_path)
+    except OSError:
+        return None
+
+
 def load_native_lib(cache_dir: Path | None = None) -> Any | None:
+
+    if cache_dir is None:
+        with _LIB_LOCK:
+            cached = _LIB_CACHE.get(_PACKAGED_LIB)
+            if cached is not None:
+                return cached
+            if _FAILED_BUILDS.get((_PACKAGED_LIB, "")) is not _FAILED and _is_safe_packaged_lib(_PACKAGED_LIB):
+                lib = _open_lib(_PACKAGED_LIB)
+                if lib is not None:
+                    _LIB_CACHE[_PACKAGED_LIB] = lib
+                    return lib
+                _FAILED_BUILDS[(_PACKAGED_LIB, "")] = _FAILED
 
     raw_dir = cache_dir or _default_cache_dir()
     if raw_dir.is_symlink():
@@ -286,74 +462,12 @@ def load_native_lib(cache_dir: Path | None = None) -> Any | None:
             return None
         if not _is_safe_cache_dir(cdir):
             return None
-
-        ext = _shared_ext()
-        digest = hashlib.sha256(
-            _C_SRC.read_bytes()
-            + b"\0"
-            + cc.encode()
-            + b"\0"
-            + " ".join(flags).encode()
-            + b"\0"
-            + f"{sys.platform}:{platform.machine()}".encode()
-        ).hexdigest()[:16]
-        lib_path = cdir / f"libhadamard_fastscan-{digest}{ext}"
-        hash_path = cdir / f"libhadamard_fastscan-{digest}.sha256"
-
-        expected_hash = _read_hash_sidecar(hash_path)
-        need_compile = not (expected_hash is not None and _is_safe_lib_file(lib_path, expected_hash))
-
-        if need_compile:
-            tmp_lib: Path | None = None
-            tmp_hash: Path | None = None
-            try:
-                cdir.mkdir(parents=True, exist_ok=True)
-                if os.name == "posix":
-                    os.chmod(cdir, 0o700)
-                if not _is_safe_cache_dir(cdir):
-                    return None
-                fd, tmp_name = tempfile.mkstemp(prefix=f".hadamard-{digest}-", suffix=ext, dir=cdir)
-                os.close(fd)
-                tmp_lib = Path(tmp_name)
-                proc = subprocess.run(
-                    [cc, *flags, str(_C_SRC), "-o", str(tmp_lib), "-lm"],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if proc.returncode != 0 or not tmp_lib.is_file() or tmp_lib.is_symlink():
-                    tmp_lib.unlink(missing_ok=True)
-                    return None
-                if os.name == "posix":
-                    os.chmod(tmp_lib, 0o700)
-                bin_sha = hashlib.sha256(tmp_lib.read_bytes()).hexdigest()
-                hfd, htmp_name = tempfile.mkstemp(prefix=f".hadamard-{digest}-", suffix=".sha256", dir=cdir)
-                tmp_hash = Path(htmp_name)
-                with os.fdopen(hfd, "w", encoding="utf-8") as hf:
-                    hf.write(bin_sha + "\n")
-                    hf.flush()
-                    os.fsync(hf.fileno())
-                if os.name == "posix":
-                    os.chmod(tmp_hash, 0o600)
-                tmp_lib.replace(lib_path)
-                tmp_hash.replace(hash_path)
-                expected_hash = bin_sha
-            except (OSError, subprocess.SubprocessError):
-                if tmp_lib is not None:
-                    with contextlib.suppress(OSError):
-                        tmp_lib.unlink(missing_ok=True)
-                if tmp_hash is not None:
-                    with contextlib.suppress(OSError):
-                        tmp_hash.unlink(missing_ok=True)
-                return None
-
-        if not _is_safe_lib_file(lib_path, expected_hash):
+        key = (cdir, _source_digest(cc, flags))
+        if _FAILED_BUILDS.get(key) is _FAILED:
             return None
-        try:
-            lib = ctypes.CDLL(str(lib_path))
-            _bind_abi(lib)
-        except (OSError, AttributeError):
+        lib = _load_from_cache_dir(cc, flags, cdir, key[1])
+        if lib is None:
+            _FAILED_BUILDS[key] = _FAILED
             return None
         _LIB_CACHE[cdir] = lib
         return lib
