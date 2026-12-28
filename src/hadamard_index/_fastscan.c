@@ -871,9 +871,15 @@ static inline uint16x8_t rabitq_quantize_vec8_neon(
     uint16x8_t v_one_u16,
     uint16x8_t v_maxq_u16
 ) {
-    float32x4_t q0 = vmaxnmq_f32(v_one_f, vminnmq_f32(v_maxq_f, x0));
-    float32x4_t q1 = vmaxnmq_f32(v_one_f, vminnmq_f32(v_maxq_f, x1));
-    uint16x8_t u = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(q0)), vqmovn_u32(vcvtq_u32_f32(q1)));
+    const float32x4_t v_inf = vdupq_n_f32(INFINITY);
+    const uint32x4_t v_one_u32 = vdupq_n_u32(1u);
+    const uint32x4_t fin0 = vandq_u32(vceqq_f32(x0, x0), vcltq_f32(vabsq_f32(x0), v_inf));
+    const uint32x4_t fin1 = vandq_u32(vceqq_f32(x1, x1), vcltq_f32(vabsq_f32(x1), v_inf));
+    const float32x4_t c0 = vminnmq_f32(v_maxq_f, vmaxnmq_f32(v_one_f, x0));
+    const float32x4_t c1 = vminnmq_f32(v_maxq_f, vmaxnmq_f32(v_one_f, x1));
+    const uint32x4_t u0 = vbslq_u32(fin0, vcvtq_u32_f32(vrndnq_f32(c0)), v_one_u32);
+    const uint32x4_t u1 = vbslq_u32(fin1, vcvtq_u32_f32(vrndnq_f32(c1)), v_one_u32);
+    uint16x8_t u = vcombine_u16(vqmovn_u32(u0), vqmovn_u32(u1));
     return vminq_u16(v_maxq_u16, vmaxq_u16(v_one_u16, u));
 }
 #endif
@@ -1034,6 +1040,10 @@ size_t rabitq_search_topk(
     const size_t bytes_per_vec = (bits_per_dim == 1) ? (dim >> 3) : (dim >> 2);
     const size_t n_nibbles = bytes_per_vec * 2u;
     const float bias = (float)(n_nibbles * 128u);
+    const float default_scale = (bits_per_dim == 1)
+        ? (1.25331414f / HI_SQRTF((float)dim))
+        : (1.0f / (0.88253f * HI_SQRTF((float)dim)));
+    const int use_est = (factors != NULL) || has_orth_mu;
 
     int store_shift = 0;
     if (n_nibbles > 256u) {
@@ -1081,6 +1091,7 @@ size_t rabitq_search_topk(
     const float32x4_t v_two_q = vdupq_n_f32(2.0f * 4096.0f);
     const float32x4_t v_bq_q = vdupq_n_f32(b_q * 4096.0f);
     const float32x4_t v_one_f = vdupq_n_f32(1.0f);
+    const float32x4_t v_def_f = vdupq_n_f32(default_scale);
     const float32x4_t v_maxq_f = vdupq_n_f32(16383.0f);
     const int32x4_t v_neg_shift = vdupq_n_s32(-store_shift);
     const uint16x8_t v_one_u16 = vdupq_n_u16(1u);
@@ -1117,11 +1128,11 @@ size_t rabitq_search_topk(
                 uint32x4_t tot0, tot1, tot2, tot3;
                 accum_vec16_u32_neon(base, bytes_per_vec, lut_lo, lut_hi, mask_lo, &tot0, &tot1, &tot2, &tot3);
 
-                if (factors != NULL) {
-                    float32x4_t f0 = vld1q_f32(factors + i);
-                    float32x4_t f1 = vld1q_f32(factors + i + 4u);
-                    float32x4_t f2 = vld1q_f32(factors + i + 8u);
-                    float32x4_t f3 = vld1q_f32(factors + i + 12u);
+                if (use_est) {
+                    float32x4_t f0 = (factors != NULL) ? vld1q_f32(factors + i) : v_def_f;
+                    float32x4_t f1 = (factors != NULL) ? vld1q_f32(factors + i + 4u) : v_def_f;
+                    float32x4_t f2 = (factors != NULL) ? vld1q_f32(factors + i + 8u) : v_def_f;
+                    float32x4_t f3 = (factors != NULL) ? vld1q_f32(factors + i + 12u) : v_def_f;
                     float32x4_t d0 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot0), v_bias), v_inv_scale_q);
                     float32x4_t d1 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot1), v_bias), v_inv_scale_q);
                     float32x4_t d2 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot2), v_bias), v_inv_scale_q);
@@ -1182,9 +1193,10 @@ size_t rabitq_search_topk(
                     uint8_t byte = row[b];
                     tot += (uint32_t)tbl_lo_arr[b][byte & 0x0Fu] + (uint32_t)tbl_hi_arr[b][byte >> 4];
                 }
-                if (factors != NULL) {
+                if (use_est) {
                     float base_i = has_orth_mu ? (proj_mu[i] * b_q) : 0.0f;
-                    float est = base_i + factors[i] * ((float)tot - bias) * inv_scale;
+                    float fi = (factors != NULL) ? factors[i] : default_scale;
+                    float est = base_i + fi * ((float)tot - bias) * inv_scale;
                     u = rabitq_quantize_est(est);
                 } else {
                     uint32_t sh = tot >> store_shift;
@@ -1273,11 +1285,11 @@ size_t rabitq_search_topk(
                     uint32x4_t tot0, tot1, tot2, tot3;
                     accum_vec16_u32_neon(base, bytes_per_vec, lut_lo, lut_hi, mask_lo, &tot0, &tot1, &tot2, &tot3);
 
-                    if (factors != NULL) {
-                        float32x4_t f0 = vld1q_f32(factors + i);
-                        float32x4_t f1 = vld1q_f32(factors + i + 4u);
-                        float32x4_t f2 = vld1q_f32(factors + i + 8u);
-                        float32x4_t f3 = vld1q_f32(factors + i + 12u);
+                    if (use_est) {
+                        float32x4_t f0 = (factors != NULL) ? vld1q_f32(factors + i) : v_def_f;
+                        float32x4_t f1 = (factors != NULL) ? vld1q_f32(factors + i + 4u) : v_def_f;
+                        float32x4_t f2 = (factors != NULL) ? vld1q_f32(factors + i + 8u) : v_def_f;
+                        float32x4_t f3 = (factors != NULL) ? vld1q_f32(factors + i + 12u) : v_def_f;
                         float32x4_t d0 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot0), v_bias), v_inv_scale_q);
                         float32x4_t d1 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot1), v_bias), v_inv_scale_q);
                         float32x4_t d2 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot2), v_bias), v_inv_scale_q);
@@ -1377,9 +1389,10 @@ size_t rabitq_search_topk(
                     uint8_t byte = row[b];
                     tot += (uint32_t)tbl_lo_arr[b][byte & 0x0Fu] + (uint32_t)tbl_hi_arr[b][byte >> 4];
                 }
-                if (factors != NULL) {
+                if (use_est) {
                     float base_i = has_orth_mu ? (proj_mu[i] * b_q) : 0.0f;
-                    float est = base_i + factors[i] * ((float)tot - bias) * inv_scale;
+                    float fi = (factors != NULL) ? factors[i] : default_scale;
+                    float est = base_i + fi * ((float)tot - bias) * inv_scale;
                     u = rabitq_quantize_est(est);
                 } else {
                     uint32_t sh = tot >> store_shift;
@@ -1422,9 +1435,10 @@ size_t rabitq_search_topk(
                 uint8_t byte = row[b];
                 tot += (uint32_t)tbl_lo_arr[b][byte & 0x0Fu] + (uint32_t)tbl_hi_arr[b][byte >> 4];
             }
-            if (factors != NULL) {
+            if (use_est) {
                 float base_i = has_orth_mu ? (proj_mu[i] * b_q) : 0.0f;
-                float est = base_i + factors[i] * ((float)tot - bias) * inv_scale;
+                float fi = (factors != NULL) ? factors[i] : default_scale;
+                float est = base_i + fi * ((float)tot - bias) * inv_scale;
                 u = rabitq_quantize_est(est);
             } else {
                 uint32_t sh = tot >> store_shift;
@@ -1522,9 +1536,6 @@ size_t rabitq_search_topk(
             scores[i] = cosine_i8_dim(int8_vecs + (size_t)row_idx * dim, q_unit, dim);
         }
     } else {
-        const float default_scale = (bits_per_dim == 1)
-            ? (1.25331414f / HI_SQRTF((float)dim))
-            : (1.0f / (0.88253f * HI_SQRTF((float)dim)));
         for (size_t i = 0; i < got; i++) {
             size_t row_idx = (size_t)cands[i];
             float base_i = has_orth_mu ? (proj_mu[row_idx] * b_q) : 0.0f;
@@ -1839,6 +1850,7 @@ int rabitq_encode_4bit_split(
 
         memcpy(res, unit, dim * sizeof(float));
         if (use_subspace) {
+            if (out_proj_mu != NULL) out_proj_mu[i] = 0.0f;
             int16_t *dst_q14 = (out_subspace_q14 != NULL) ? (out_subspace_q14 + i * rank) : NULL;
             for (size_t k = 0; k < rank; k++) {
                 const float *uk = basis_u + k * dim;
@@ -2181,6 +2193,10 @@ size_t rabitq_search_packed_topk(
     const size_t block_bytes = bytes_per_vec * 16u;
     const size_t n_nibbles = bytes_per_vec * 2u;
     const float bias = (float)(n_nibbles * 128u);
+    const float default_scale = (stage1_bits == 1)
+        ? (1.25331414f / HI_SQRTF((float)dim))
+        : (1.0f / (0.88253f * HI_SQRTF((float)dim)));
+    const int use_est = (factors != NULL) || use_subspace || has_orth_mu;
 
     int store_shift = 0;
     if (n_nibbles > 256u) store_shift = 3;
@@ -2223,6 +2239,7 @@ size_t rabitq_search_packed_topk(
     const float32x4_t v_two_q = vdupq_n_f32(2.0f * 4096.0f);
     const float32x4_t v_bq_q = vdupq_n_f32(b_q * 4096.0f);
     const float32x4_t v_one_f = vdupq_n_f32(1.0f);
+    const float32x4_t v_def_f = vdupq_n_f32(default_scale);
     const float32x4_t v_maxq_f = vdupq_n_f32(16383.0f);
     const int32x4_t v_neg_shift = vdupq_n_s32(-store_shift);
     const uint16x8_t v_one_u16 = vdupq_n_u16(1u);
@@ -2266,11 +2283,11 @@ size_t rabitq_search_packed_topk(
             } else {
                 uint32x4_t tot0, tot1, tot2, tot3;
                 accum_packed16_u32_neon(blk_ptr, bytes_per_vec, lut_lo, lut_hi, mask_lo, &tot0, &tot1, &tot2, &tot3);
-                if (factors != NULL) {
-                    float32x4_t f0 = vld1q_f32(factors + i);
-                    float32x4_t f1 = vld1q_f32(factors + i + 4u);
-                    float32x4_t f2 = vld1q_f32(factors + i + 8u);
-                    float32x4_t f3 = vld1q_f32(factors + i + 12u);
+                if (use_est) {
+                    float32x4_t f0 = (factors != NULL) ? vld1q_f32(factors + i) : v_def_f;
+                    float32x4_t f1 = (factors != NULL) ? vld1q_f32(factors + i + 4u) : v_def_f;
+                    float32x4_t f2 = (factors != NULL) ? vld1q_f32(factors + i + 8u) : v_def_f;
+                    float32x4_t f3 = (factors != NULL) ? vld1q_f32(factors + i + 12u) : v_def_f;
                     float32x4_t d0 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot0), v_bias), v_inv_scale_q);
                     float32x4_t d1 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot1), v_bias), v_inv_scale_q);
                     float32x4_t d2 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(tot2), v_bias), v_inv_scale_q);
@@ -2339,8 +2356,8 @@ size_t rabitq_search_packed_topk(
                     uint8_t byte = blk[b * 16u + lane];
                     tot += (uint32_t)tbl_lo_arr[b][byte & 0x0Fu] + (uint32_t)tbl_hi_arr[b][byte >> 4];
                 }
-                if (factors != NULL) {
-                    u = rabitq_quantize_est(base_i + factors[i] * ((float)tot - bias) * inv_scale);
+                if (use_est) {
+                    u = rabitq_quantize_est(base_i + ((factors != NULL) ? factors[i] : default_scale) * ((float)tot - bias) * inv_scale);
                 } else {
                     uint32_t sh = tot >> store_shift;
                     if (sh < 1u) sh = 1u;
@@ -2386,8 +2403,8 @@ size_t rabitq_search_packed_topk(
                     uint8_t byte = blk[b * 16u + lane];
                     tot += (uint32_t)tbl_lo_arr[b][byte & 0x0Fu] + (uint32_t)tbl_hi_arr[b][byte >> 4];
                 }
-                if (factors != NULL) {
-                    u = rabitq_quantize_est(base_i + factors[i] * ((float)tot - bias) * inv_scale);
+                if (use_est) {
+                    u = rabitq_quantize_est(base_i + ((factors != NULL) ? factors[i] : default_scale) * ((float)tot - bias) * inv_scale);
                 } else {
                     uint32_t sh = tot >> store_shift;
                     if (sh < 1u) sh = 1u;
@@ -2486,9 +2503,6 @@ size_t rabitq_search_packed_topk(
             }
         }
     } else {
-        const float default_scale = (stage1_bits == 1)
-            ? (1.25331414f / HI_SQRTF((float)dim))
-            : (1.0f / (0.88253f * HI_SQRTF((float)dim)));
         for (size_t i = 0; i < got; i++) {
             size_t row_idx = (size_t)cands[i];
             float base_i = use_subspace ? subspace_dot_q14(subspace_q14 + row_idx * rank, bq_sub, rank)
@@ -2628,9 +2642,12 @@ size_t rabitq_ivf_search_topk(
     float probe_bq[256];
     size_t probe_got = 0;
     for (size_t c = 0; c < n_lists; c++) {
-        const float *cent = centroids + c * dim;
+        float cent_hat[HI_MAX_DIM];
+        if (normalize_vec_f32(centroids + c * dim, cent_hat, dim) <= 1e-8f) {
+            continue;
+        }
         float dot = 0.0f;
-        for (size_t j = 0; j < dim; j++) dot += q_unit[j] * cent[j];
+        for (size_t j = 0; j < dim; j++) dot += q_unit[j] * cent_hat[j];
         if (!HI_ISFINITE(dot)) {
             continue;
         }
@@ -2670,6 +2687,13 @@ size_t rabitq_ivf_search_topk(
     const size_t n_nibbles = bytes_per_vec * 2u;
     const float bias = (float)(n_nibbles * 128u);
 
+    if (list_offsets[n_lists] > HI_MAX_N) return 0;
+    for (size_t p = 0; p < probe_got; p++) {
+        const size_t c = probe_lists[p];
+        if (list_offsets[c] > list_offsets[c + 1u]) return 0;
+        if (list_packed_byte_offsets[c] > list_packed_byte_offsets[c + 1u]) return 0;
+    }
+
     float *q_rot_cache = NULL;
     if (int8_vecs == NULL) {
         q_rot_cache = (float *)HI_MALLOC(probe_got * dim * sizeof(float));
@@ -2697,11 +2721,15 @@ size_t rabitq_ivf_search_topk(
         const uint8_t *list_packed = packed_codes + (size_t)list_packed_byte_offsets[c];
         const float *list_factors = (factors != NULL) ? (factors + start) : NULL;
         const float *list_proj = (proj_mu != NULL) ? (proj_mu + start) : NULL;
-        const float *cent = centroids + c * dim;
+        float cent_hat[HI_MAX_DIM];
         const float b_q = probe_bq[p];
+        if (normalize_vec_f32(centroids + c * dim, cent_hat, dim) <= 1e-8f) {
+            if (q_rot_cache != NULL) memset(q_rot_cache + p * dim, 0, dim * sizeof(float));
+            continue;
+        }
 
         for (size_t j = 0; j < dim; j++) {
-            q_perp[j] = q_unit[j] - b_q * cent[j];
+            q_perp[j] = q_unit[j] - b_q * cent_hat[j];
         }
         float *q_rot = (q_rot_cache != NULL) ? (q_rot_cache + p * dim) : q_rot_local;
         if (use_hadamard > 0) {

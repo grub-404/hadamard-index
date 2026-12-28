@@ -100,6 +100,13 @@ def _hadamard_mode(hadamard: bool | int) -> int:
     return max(0, min(2, int(hadamard)))
 
 
+def _check_orthonormal(u: npt.NDArray[np.float32]) -> None:
+    r = int(u.shape[0])
+    gram_err = float(np.max(np.abs(u @ u.T - np.eye(r, dtype=np.float32))))
+    if not gram_err <= 1e-2:
+        raise ValueError("basis_u rows must be orthonormal")
+
+
 def _splitmix_signs(count: int, seed: int | None = None) -> npt.NDArray[np.float32]:
     resolved_seed = resolve_rotation_seed(seed)
     key = (count, resolved_seed)
@@ -210,8 +217,13 @@ def pack_bits_256(
     hadamard: bool = True,
     seed: int | None = None,
 ) -> npt.NDArray[np.uint16]:
-
-    src = fwht256_rotate(mat, seed=seed) if hadamard else np.asarray(mat, dtype=np.float32)
+    arr = np.asarray(mat, dtype=np.float32)
+    if arr.ndim == 1:
+        if arr.shape[0] != 256:
+            raise ValueError(f"pack_bits_256 requires 256 values, got {arr.shape[0]}")
+        row = fwht256_rotate(arr[None, :], seed=seed) if hadamard else arr[None, :]
+        return np.packbits((row > 0.0).astype(np.uint8), axis=1, bitorder="little").view(np.uint16).reshape(-1)
+    src = fwht256_rotate(arr, seed=seed) if hadamard else arr
     return np.packbits((src > 0.0).astype(np.uint8), axis=1, bitorder="little").view(np.uint16)
 
 
@@ -378,11 +390,12 @@ def fit_nuisance_subspace(
     arr = np.asarray(vectors, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0:
         raise ValueError("vectors must be a non-empty 2D array of shape (N, D)")
-    if rank <= 0:
-        raise ValueError("rank must be positive")
+    max_rank = min(32, int(arr.shape[0]), int(arr.shape[1]))
+    if not (1 <= rank <= max_rank):
+        raise ValueError(f"rank must be in [1, {max_rank}], got {rank}")
     work = arr - arr.mean(axis=0, keepdims=True) if center else arr
     _, _, vt = np.linalg.svd(work, full_matrices=False)
-    return np.ascontiguousarray(vt[: min(rank, int(vt.shape[0]))], dtype=np.float32)
+    return np.ascontiguousarray(vt[:rank], dtype=np.float32)
 
 
 def orthogonal_project(
@@ -403,7 +416,7 @@ def orthogonal_project(
     proj = q - np.float32(alpha) * ((q @ u.T) @ u)
     nrm = float(np.linalg.norm(proj))
     if nrm <= 1e-8:
-        return q
+        return np.zeros_like(q)
     return np.asarray(proj / nrm, dtype=np.float32)
 
 
@@ -484,6 +497,7 @@ def encode_rabitq_subspace(
     rank = int(u.shape[0])
     if not (1 <= rank <= 32) or int(u.shape[1]) != dim:
         raise ValueError(f"basis_u must have shape (r, {dim}) with 1 <= r <= 32, got {u.shape}")
+    _check_orthonormal(u)
     h_mode = _hadamard_mode(hadamard)
     bpv = dim // 8 if bits_per_dim == 1 else dim // 4
     if n == 0:
@@ -584,6 +598,7 @@ def encode_rabitq_4bit_split(
         rank = int(u.shape[0])
         if not (1 <= rank <= 32) or int(u.shape[1]) != dim:
             raise ValueError(f"basis_u must have shape (r, {dim}) with 1 <= r <= 32, got {u.shape}")
+        _check_orthonormal(u)
     c_arr = (
         np.ascontiguousarray(centroid, dtype=np.float32).reshape(dim) if (centroid is not None and u is None) else None
     )

@@ -23,15 +23,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build C99 shared library (-Wall -Wextra -Werror -fstack-protector-strong)
+      - name: Build C99 shared library (-Wall -Wextra -Werror -Wshadow -Wformat=2 -fno-strict-overflow)
         run: make lib
       - name: Run C99 ASan + UBSan adversarial security harness
         run: |
-          cc -O1 -g -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+          cc -O1 -g -std=c99 -Wall -Wextra -Werror -Wshadow -Wformat=2 -fno-strict-overflow \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
             tests/asan_fuzz.c src/hadamard_index/_fastscan.c -Iinclude -o /tmp/hadamard_asan_fuzz -lm
           /tmp/hadamard_asan_fuzz
       - name: Install package & dev dependencies
         run: python -m pip install --upgrade pip && pip install -e . pytest ruff mypy
+      - name: Assert native scan library is available
+        run: python -c "import hadamard_index as hi; assert hi.native_scan_available(), 'native lib unavailable'"
       - name: Run pytest
         run: PYTHONPATH=src pytest -v
       - name: Lint & format check (ruff)

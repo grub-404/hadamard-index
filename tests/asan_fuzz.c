@@ -187,9 +187,213 @@ static void test_nan_inf_and_edge_sizes(void) {
     }
 }
 
+static void fill_random_bytes(uint8_t *buf, size_t count) {
+    for (size_t i = 0; i < count; i++) buf[i] = (uint8_t)next_u64();
+}
+
+static void make_unit_random(float *v, size_t dim) {
+    float nsq = 0.0f;
+    for (size_t j = 0; j < dim; j++) {
+        v[j] = next_unit_f32();
+        nsq += v[j] * v[j];
+    }
+    float inv = 1.0f / sqrtf(nsq);
+    for (size_t j = 0; j < dim; j++) v[j] *= inv;
+}
+
+#define T_DIM 128u
+#define T_N 37u
+#define T_BPV (T_DIM / 8u)
+#define T_BLOCKS ((T_N + 15u) / 16u)
+
+static float poison_value(size_t i) {
+    switch ((i / 4u) % 3u) {
+        case 0: return NAN;
+        case 1: return INFINITY;
+        default: return -INFINITY;
+    }
+}
+
+static void test_poisoned_rows_never_rank_top(void) {
+    uint8_t codes[T_N * T_BPV];
+    uint8_t packed[T_BLOCKS * T_BPV * 16u];
+    float fac[T_N], pm[T_N], cen[T_DIM], q[T_DIM], out_sc[16];
+    int64_t out_idx[16];
+
+    fill_random_bytes(codes, sizeof(codes));
+    make_unit_random(q, T_DIM);
+    make_unit_random(cen, T_DIM);
+    assert(fastscan_pack_blocks(codes, T_N, T_BPV, packed) == 0);
+
+    for (int variant = 0; variant < 2; variant++) {
+        for (size_t i = 0; i < T_N; i++) {
+            fac[i] = 0.5f;
+            pm[i] = 0.1f * (float)((i % 5u) + 1u);
+            if (i % 4u == 0u) {
+                if (variant == 0) {
+                    fac[i] = poison_value(i);
+                } else {
+                    pm[i] = poison_value(i);
+                }
+            }
+        }
+
+        size_t got = rabitq_search_topk(codes, fac, pm, NULL, NULL, NULL, T_N, T_DIM, 1, q, cen, -1, 0, 0, 2, 16u, 10u, out_idx, out_sc, NULL);
+        assert(got == 10u);
+        for (size_t k = 0; k < got; k++) {
+            assert(out_idx[k] >= 0 && (size_t)out_idx[k] < T_N);
+            assert(out_idx[k] % 4 != 0);
+            assert(isfinite(out_sc[k]));
+        }
+
+        size_t got_p = rabitq_search_packed_topk(packed, fac, pm, NULL, NULL, NULL, NULL, NULL, NULL, T_N, T_DIM, 1, q, cen, NULL, 0u, -1, 0, 0, 2, 16u, 10u, out_idx, out_sc, NULL);
+        assert(got_p == 10u);
+        for (size_t k = 0; k < got_p; k++) {
+            assert(out_idx[k] >= 0 && (size_t)out_idx[k] < T_N);
+            assert(out_idx[k] % 4 != 0);
+            assert(isfinite(out_sc[k]));
+        }
+    }
+}
+
+#define E_DIM 128u
+#define E_N 37u
+#define E_BPV (E_DIM / 8u)
+#define E_RANK 2u
+
+static void test_factors_null_exact_match_ranks_first(void) {
+    float vecs[E_N * E_DIM];
+    float cen[E_DIM];
+    float basis[E_RANK * E_DIM];
+    float fac[E_N], pm[E_N], q[E_DIM], out_sc[16];
+    uint8_t codes[E_N * E_BPV];
+    uint8_t packed[T_BLOCKS * E_BPV * 16u];
+    int16_t sq14[E_N * E_RANK];
+    int64_t out_idx[16];
+    const size_t probes[3] = {0u, 17u, 36u};
+
+    for (size_t i = 0; i < E_N; i++) make_unit_random(vecs + i * E_DIM, E_DIM);
+    make_unit_random(cen, E_DIM);
+    for (size_t k = 0; k < E_RANK; k++) make_unit_random(basis + k * E_DIM, E_DIM);
+
+    for (size_t pi = 0; pi < 3u; pi++) {
+        const size_t t = probes[pi];
+        memcpy(q, vecs + t * E_DIM, E_DIM * sizeof(float));
+
+        assert(rabitq_encode_1bit(vecs, E_N, E_DIM, cen, 2, codes, fac, pm) == 0);
+        size_t got = rabitq_search_topk(codes, NULL, pm, NULL, NULL, NULL, E_N, E_DIM, 1, q, cen, -1, 0, 0, 2, 16u, 10u, out_idx, out_sc, NULL);
+        assert(got > 0u);
+        assert(out_idx[0] == (int64_t)t);
+
+        assert(rabitq_encode_subspace(vecs, E_N, E_DIM, 1, basis, E_RANK, 2, codes, fac, sq14) == 0);
+        assert(fastscan_pack_blocks(codes, E_N, E_BPV, packed) == 0);
+        got = rabitq_search_packed_topk(packed, NULL, NULL, sq14, NULL, NULL, NULL, NULL, NULL, E_N, E_DIM, 1, q, NULL, basis, E_RANK, -1, 0, 0, 2, 16u, 10u, out_idx, out_sc, NULL);
+        assert(got > 0u);
+        assert(out_idx[0] == (int64_t)t);
+    }
+}
+
+#define I_DIM 128u
+#define I_N 20u
+#define I_BPV (I_DIM / 8u)
+#define I_LISTS 3u
+
+static void test_ivf_scaled_centroids_and_empty_lists(void) {
+    const uint64_t loff[4] = {0u, 8u, 8u, 20u};
+    const uint64_t pboff[4] = {0u, 16u * I_BPV, 16u * I_BPV, 32u * I_BPV};
+    float vecs[I_N * I_DIM];
+    float cents_scaled[I_LISTS * I_DIM];
+    float cents_unit[I_LISTS * I_DIM];
+    float fac[I_N], pm[I_N];
+    uint8_t codes[I_N * I_BPV];
+    uint8_t packed[32u * I_BPV];
+    uint8_t blk[16u * I_BPV];
+    int64_t out_idx[16];
+    float out_sc[16];
+    float q[I_DIM];
+
+    for (size_t i = 0; i < I_N; i++) make_unit_random(vecs + i * I_DIM, I_DIM);
+    memset(packed, 0, sizeof(packed));
+
+    for (size_t c = 0; c < I_LISTS; c++) {
+        float *dst = cents_unit + c * I_DIM;
+        if (c == 1u) {
+            make_unit_random(dst, I_DIM);
+        } else {
+            size_t s = loff[c];
+            size_t e = loff[c + 1u];
+            memset(dst, 0, I_DIM * sizeof(float));
+            for (size_t i = s; i < e; i++) {
+                for (size_t j = 0; j < I_DIM; j++) dst[j] += vecs[i * I_DIM + j];
+            }
+            float nsq = 0.0f;
+            for (size_t j = 0; j < I_DIM; j++) nsq += dst[j] * dst[j];
+            float inv = 1.0f / sqrtf(nsq);
+            for (size_t j = 0; j < I_DIM; j++) dst[j] *= inv;
+        }
+        for (size_t j = 0; j < I_DIM; j++) cents_scaled[c * I_DIM + j] = 5.0f * cents_unit[c * I_DIM + j];
+    }
+
+    for (size_t c = 0; c < I_LISTS; c++) {
+        size_t s = loff[c];
+        size_t cnt = loff[c + 1u] - s;
+        if (cnt == 0u) continue;
+        assert(rabitq_encode_1bit(vecs + s * I_DIM, cnt, I_DIM, cents_unit + c * I_DIM, 2, codes + s * I_BPV, fac + s, pm + s) == 0);
+        memset(blk, 0, sizeof(blk));
+        assert(fastscan_pack_blocks(codes + s * I_BPV, cnt, I_BPV, blk) == 0);
+        memcpy(packed + pboff[c], blk, ((cnt + 15u) / 16u) * 16u * I_BPV);
+    }
+
+    const size_t probes[2] = {3u, 13u};
+    for (size_t pi = 0; pi < 2u; pi++) {
+        const size_t t = probes[pi];
+        memcpy(q, vecs + t * I_DIM, I_DIM * sizeof(float));
+
+        size_t got_scaled = rabitq_ivf_search_topk(
+            cents_scaled, I_LISTS, loff, pboff, NULL, packed, fac, pm, NULL, NULL, NULL,
+            I_DIM, 1, q, I_LISTS + 4u, 2, 16u, 10u, out_idx, out_sc
+        );
+        assert(got_scaled > 0u);
+        for (size_t k = 0; k < got_scaled; k++) {
+            assert(out_idx[k] >= 0 && (size_t)out_idx[k] < I_N);
+            assert(isfinite(out_sc[k]));
+        }
+        assert(out_idx[0] == (int64_t)t);
+
+        size_t got_unit = rabitq_ivf_search_topk(
+            cents_unit, I_LISTS, loff, pboff, NULL, packed, fac, pm, NULL, NULL, NULL,
+            I_DIM, 1, q, I_LISTS, 2, 16u, 10u, out_idx, out_sc
+        );
+        assert(got_unit > 0u);
+        assert(out_idx[0] == (int64_t)t);
+    }
+}
+
+static void test_encode_split_zeroes_proj_mu_with_subspace(void) {
+    float vecs[5u * E_DIM];
+    float cen[E_DIM];
+    float basis[E_RANK * E_DIM];
+    float fc[5], ff[5], pm[5];
+    uint8_t hi[5u * E_DIM / 4u];
+    uint8_t lo[5u * E_DIM / 4u];
+    int16_t sq14[5u * E_RANK];
+
+    for (size_t i = 0; i < 5u; i++) make_unit_random(vecs + i * E_DIM, E_DIM);
+    make_unit_random(cen, E_DIM);
+    for (size_t k = 0; k < E_RANK; k++) make_unit_random(basis + k * E_DIM, E_DIM);
+    for (size_t i = 0; i < 5u; i++) pm[i] = 123.0f;
+
+    assert(rabitq_encode_4bit_split(vecs, 5u, E_DIM, cen, basis, E_RANK, 2, hi, lo, fc, ff, pm, sq14) == 0);
+    for (size_t i = 0; i < 5u; i++) assert(pm[i] == 0.0f);
+}
+
 int main(void) {
     test_null_and_overflow_guards();
     test_nan_inf_and_edge_sizes();
+    test_poisoned_rows_never_rank_top();
+    test_factors_null_exact_match_ranks_first();
+    test_ivf_scaled_centroids_and_empty_lists();
+    test_encode_split_zeroes_proj_mu_with_subspace();
     printf("ASan/UBSan adversarial security harness: ALL PASSED\n");
     return 0;
 }
