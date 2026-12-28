@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any
 
@@ -39,8 +40,9 @@ class CustomHook(BuildHookInterface):
         subprocess.run([cc, *flags, str(src), "-o", str(out), "-lm"], check=True)
         self._built = out
 
+        plat = os.environ.get("HADAMARD_WHEEL_PLAT") or sysconfig.get_platform().replace("-", "_").replace(".", "_")
         build_data["pure_python"] = False
-        build_data["infer_tag"] = True
+        build_data["tag"] = f"py3-none-{plat}"
         force_include: dict[str, str] = build_data.setdefault("force_include", {})
         force_include[str(out.relative_to(root))] = f"hadamard_index/{out.name}"
 
