@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hadamard-index"
-version = "0.5.1"
+version = "0.5.2"
 description = "Zero-bloat C99 (ARM64 NEON, WASM SIMD128, x86_64 SSSE3) Matryoshka Hadamard 1/2/4-bit Lloyd-Max RaBitQ, PCA Subspace, IVF-RaBitQ + int8 + SQLite FTS5 hybrid vector store"
 readme = "README.md"
 license = "MIT"

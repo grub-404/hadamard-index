@@ -36,14 +36,22 @@ class CustomHook(BuildHookInterface):
             raise RuntimeError("HADAMARD_BUILD_EXT=1 requires a C compiler (clang, gcc, or cc) on PATH")
 
         flags = ["-O3", "-std=c99", "-shared", "-fPIC"]
-        if platform.machine().lower() in ("x86_64", "amd64"):
+        arch = platform.machine().lower()
+        if sys.platform == "darwin":
+            flags.extend(["-arch", arch, "-mmacosx-version-min=11.0"])
+        elif arch in ("x86_64", "amd64"):
             flags.append("-mssse3")
         if not sys.platform.startswith("win"):
             flags.append("-fstack-protector-strong")
         subprocess.run([cc, *flags, str(src), "-o", str(out), "-lm"], check=True)
         self._built = out
 
-        plat = os.environ.get("HADAMARD_WHEEL_PLAT") or sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        default_plat = (
+            f"macosx_11_0_{arch}"
+            if sys.platform == "darwin"
+            else sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        )
+        plat = os.environ.get("HADAMARD_WHEEL_PLAT") or default_plat
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{plat}"
         force_include: dict[str, str] = build_data.setdefault("force_include", {})

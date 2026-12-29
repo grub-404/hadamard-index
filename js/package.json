@@ -1,6 +1,6 @@
 {
   "name": "hadamard-index",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "WebAssembly SIMD128 1/2/4-bit Hadamard RaBitQ FastScan + int8 rerank with bitmap, bitmask, and exact date filters",
   "type": "module",
   "main": "./index.mjs",
